@@ -75,7 +75,7 @@ where
     }
 
     fn cursor(&self, line: usize) -> Option<Self::Cursor<'_>> {
-        self.get(line).map(TextBaseline::cursor)
+        self.get(line).map(|baseline| baseline.cursor())
     }
 }
 
@@ -93,7 +93,7 @@ where
     }
 
     fn cursor(&self, line: usize) -> Option<Self::Cursor<'_>> {
-        self.get(line).map(TextBaseline::cursor)
+        self.get(line).map(|baseline| baseline.cursor())
     }
 }
 

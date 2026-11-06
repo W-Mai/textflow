@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Slice and array baseline providers compile on Rust 1.85 without requiring static baseline storage.
+
 - Leading, consecutive and trailing paragraph breaks retain empty lines and bounded caret positions, including CRLF without an intermediate caret.
 
 - Paragraph separators bypass font coverage and both shaping passes. LF, CR and CRLF retain their source ranges without producing missing glyphs or contributing width.

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-11-06
+
 ### Fixed
 
 - Slice and array baseline providers compile on Rust 1.85 without requiring static baseline storage.

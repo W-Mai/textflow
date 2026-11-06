@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "sourceHash": "bf9618925aa200aa57bef5c5598eb1be1fcf5b2e818d44aa052882f6d30efb91",
-  "crateVersion": "0.3.3",
+  "sourceHash": "86c91696cc03e5125edfe8cce47a5161c0f99216aa15be1ea53ff759e856fb74",
+  "crateVersion": "0.3.4",
   "toolchain": {
     "rustc": "rustc 1.95.0-nightly (57d2fb136 2026-02-01)",
-    "binaryen": "wasm-opt version 130",
+    "binaryen": "wasm-opt version 133",
     "target": "wasm32-unknown-unknown",
     "optimization": "opt-level=z, lto=true, panic=abort",
     "meter": "Binaryen --log-execution callback events"
@@ -21,16 +21,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 108827,
+      "wasmBytes": 110588,
       "initialPages": 18,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 8184
+          "meteredOperations": 9012
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7390
+          "meteredOperations": 8090
         },
         "bidi": {
           "inputChars": 19,
@@ -38,27 +38,27 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 29239
+          "meteredOperations": 31205
         },
         "workspace": {
           "inputChars": 87,
-          "meteredOperations": 118463
+          "meteredOperations": 127256
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 31470
+          "meteredOperations": 33436
         },
         "arabic": {
           "inputChars": 13,
-          "meteredOperations": 5764
+          "meteredOperations": 6044
         },
         "thai": {
           "inputChars": 7,
-          "meteredOperations": 2402
+          "meteredOperations": 2568
         },
         "devanagari": {
           "inputChars": 13,
-          "meteredOperations": 3915
+          "meteredOperations": 4129
         }
       }
     },
@@ -72,16 +72,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 107285,
+      "wasmBytes": 109046,
       "initialPages": 18,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 8184
+          "meteredOperations": 9012
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7390
+          "meteredOperations": 8090
         },
         "bidi": {
           "inputChars": 19,
@@ -89,23 +89,23 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 29239
+          "meteredOperations": 31205
         },
         "workspace": {
           "inputChars": 87,
-          "meteredOperations": 118463
+          "meteredOperations": 127256
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 31470
+          "meteredOperations": 33436
         },
         "arabic": {
           "inputChars": 13,
-          "meteredOperations": 5764
+          "meteredOperations": 6044
         },
         "devanagari": {
           "inputChars": 13,
-          "meteredOperations": 3915
+          "meteredOperations": 4129
         }
       }
     },
@@ -119,16 +119,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 103204,
+      "wasmBytes": 104965,
       "initialPages": 18,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 8184
+          "meteredOperations": 9012
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7390
+          "meteredOperations": 8090
         },
         "bidi": {
           "inputChars": 19,
@@ -136,23 +136,23 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 29239
+          "meteredOperations": 31205
         },
         "workspace": {
           "inputChars": 87,
-          "meteredOperations": 118463
+          "meteredOperations": 127256
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 31470
+          "meteredOperations": 33436
         },
         "arabic": {
           "inputChars": 13,
-          "meteredOperations": 5764
+          "meteredOperations": 6044
         },
         "thai": {
           "inputChars": 7,
-          "meteredOperations": 2402
+          "meteredOperations": 2568
         }
       }
     },
@@ -165,16 +165,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 101540,
+      "wasmBytes": 103301,
       "initialPages": 18,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 8184
+          "meteredOperations": 9012
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7390
+          "meteredOperations": 8090
         },
         "bidi": {
           "inputChars": 19,
@@ -182,19 +182,19 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 29239
+          "meteredOperations": 31205
         },
         "workspace": {
           "inputChars": 87,
-          "meteredOperations": 118463
+          "meteredOperations": 127256
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 31470
+          "meteredOperations": 33436
         },
         "arabic": {
           "inputChars": 13,
-          "meteredOperations": 5760
+          "meteredOperations": 6040
         }
       }
     },
@@ -208,16 +208,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 105224,
+      "wasmBytes": 107007,
       "initialPages": 18,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 8184
+          "meteredOperations": 9012
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7390
+          "meteredOperations": 8090
         },
         "bidi": {
           "inputChars": 19,
@@ -225,23 +225,23 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 29239
+          "meteredOperations": 31205
         },
         "workspace": {
           "inputChars": 87,
-          "meteredOperations": 118463
+          "meteredOperations": 127256
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 31470
+          "meteredOperations": 33436
         },
         "thai": {
           "inputChars": 7,
-          "meteredOperations": 2402
+          "meteredOperations": 2568
         },
         "devanagari": {
           "inputChars": 13,
-          "meteredOperations": 3891
+          "meteredOperations": 4105
         }
       }
     },
@@ -254,16 +254,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 103598,
+      "wasmBytes": 105359,
       "initialPages": 18,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 8184
+          "meteredOperations": 9012
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7390
+          "meteredOperations": 8090
         },
         "bidi": {
           "inputChars": 19,
@@ -271,19 +271,19 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 29239
+          "meteredOperations": 31205
         },
         "workspace": {
           "inputChars": 87,
-          "meteredOperations": 118463
+          "meteredOperations": 127256
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 31470
+          "meteredOperations": 33436
         },
         "devanagari": {
           "inputChars": 13,
-          "meteredOperations": 3903
+          "meteredOperations": 4117
         }
       }
     },
@@ -296,16 +296,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 99188,
+      "wasmBytes": 100949,
       "initialPages": 18,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 7956
+          "meteredOperations": 8578
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7042
+          "meteredOperations": 7568
         },
         "bidi": {
           "inputChars": 19,
@@ -313,19 +313,19 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 28195
+          "meteredOperations": 29987
         },
         "workspace": {
           "inputChars": 87,
-          "meteredOperations": 114477
+          "meteredOperations": 122400
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 30426
+          "meteredOperations": 32218
         },
         "thai": {
           "inputChars": 7,
-          "meteredOperations": 2330
+          "meteredOperations": 2482
         }
       }
     },
@@ -337,16 +337,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 96708,
+      "wasmBytes": 98468,
       "initialPages": 18,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 7956
+          "meteredOperations": 8578
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7042
+          "meteredOperations": 7568
         },
         "bidi": {
           "inputChars": 19,
@@ -354,15 +354,15 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 28195
+          "meteredOperations": 29987
         },
         "workspace": {
           "inputChars": 87,
-          "meteredOperations": 114477
+          "meteredOperations": 122400
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 30426
+          "meteredOperations": 32218
         }
       }
     },
@@ -373,16 +373,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 90828,
+      "wasmBytes": 92589,
       "initialPages": 18,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 7956
+          "meteredOperations": 8578
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7042
+          "meteredOperations": 7568
         },
         "bidi": {
           "inputChars": 19,
@@ -390,22 +390,22 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 28123
+          "meteredOperations": 29915
         },
         "workspace": {
           "inputChars": 87,
-          "meteredOperations": 114340
+          "meteredOperations": 122263
         }
       }
     },
     "base": {
       "features": [],
-      "wasmBytes": 18087,
+      "wasmBytes": 18374,
       "initialPages": 17,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 6769
+          "meteredOperations": 7185
         }
       }
     },
@@ -419,16 +419,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 90762,
+      "wasmBytes": 92549,
       "initialPages": 17,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 8184
+          "meteredOperations": 9012
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7390
+          "meteredOperations": 8090
         },
         "bidi": {
           "inputChars": 19,
@@ -436,23 +436,23 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 29232
+          "meteredOperations": 31198
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 31463
+          "meteredOperations": 33429
         },
         "arabic": {
           "inputChars": 13,
-          "meteredOperations": 5759
+          "meteredOperations": 6039
         },
         "thai": {
           "inputChars": 7,
-          "meteredOperations": 2391
+          "meteredOperations": 2557
         },
         "devanagari": {
           "inputChars": 13,
-          "meteredOperations": 3896
+          "meteredOperations": 4110
         }
       }
     },
@@ -465,16 +465,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 89233,
+      "wasmBytes": 91001,
       "initialPages": 17,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 8184
+          "meteredOperations": 9012
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7390
+          "meteredOperations": 8090
         },
         "bidi": {
           "inputChars": 19,
@@ -482,19 +482,19 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 29232
+          "meteredOperations": 31198
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 31463
+          "meteredOperations": 33429
         },
         "arabic": {
           "inputChars": 13,
-          "meteredOperations": 5759
+          "meteredOperations": 6039
         },
         "devanagari": {
           "inputChars": 13,
-          "meteredOperations": 3896
+          "meteredOperations": 4110
         }
       }
     },
@@ -507,16 +507,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 85167,
+      "wasmBytes": 86934,
       "initialPages": 17,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 8184
+          "meteredOperations": 9012
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7390
+          "meteredOperations": 8090
         },
         "bidi": {
           "inputChars": 19,
@@ -524,19 +524,19 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 29232
+          "meteredOperations": 31198
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 31463
+          "meteredOperations": 33429
         },
         "arabic": {
           "inputChars": 13,
-          "meteredOperations": 5759
+          "meteredOperations": 6039
         },
         "thai": {
           "inputChars": 7,
-          "meteredOperations": 2391
+          "meteredOperations": 2557
         }
       }
     },
@@ -548,16 +548,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 83496,
+      "wasmBytes": 85263,
       "initialPages": 17,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 8184
+          "meteredOperations": 9012
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7390
+          "meteredOperations": 8090
         },
         "bidi": {
           "inputChars": 19,
@@ -565,15 +565,15 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 29232
+          "meteredOperations": 31198
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 31463
+          "meteredOperations": 33429
         },
         "arabic": {
           "inputChars": 13,
-          "meteredOperations": 5755
+          "meteredOperations": 6035
         }
       }
     },
@@ -586,16 +586,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 87205,
+      "wasmBytes": 88972,
       "initialPages": 17,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 8184
+          "meteredOperations": 9012
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7390
+          "meteredOperations": 8090
         },
         "bidi": {
           "inputChars": 19,
@@ -603,19 +603,19 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 29232
+          "meteredOperations": 31198
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 31463
+          "meteredOperations": 33429
         },
         "thai": {
           "inputChars": 7,
-          "meteredOperations": 2391
+          "meteredOperations": 2557
         },
         "devanagari": {
           "inputChars": 13,
-          "meteredOperations": 3880
+          "meteredOperations": 4094
         }
       }
     },
@@ -627,16 +627,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 85549,
+      "wasmBytes": 87318,
       "initialPages": 17,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 8184
+          "meteredOperations": 9012
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7390
+          "meteredOperations": 8090
         },
         "bidi": {
           "inputChars": 19,
@@ -644,15 +644,15 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 29232
+          "meteredOperations": 31198
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 31463
+          "meteredOperations": 33429
         },
         "devanagari": {
           "inputChars": 13,
-          "meteredOperations": 3892
+          "meteredOperations": 4106
         }
       }
     },
@@ -664,16 +664,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 81145,
+      "wasmBytes": 82915,
       "initialPages": 17,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 7956
+          "meteredOperations": 8578
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7042
+          "meteredOperations": 7568
         },
         "bidi": {
           "inputChars": 19,
@@ -681,15 +681,15 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 28188
+          "meteredOperations": 29980
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 30419
+          "meteredOperations": 32211
         },
         "thai": {
           "inputChars": 7,
-          "meteredOperations": 2319
+          "meteredOperations": 2471
         }
       }
     },
@@ -700,16 +700,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 78659,
+      "wasmBytes": 80426,
       "initialPages": 17,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 7956
+          "meteredOperations": 8578
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7042
+          "meteredOperations": 7568
         },
         "bidi": {
           "inputChars": 19,
@@ -717,11 +717,11 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 28188
+          "meteredOperations": 29980
         },
         "complex-shaping": {
           "inputChars": 87,
-          "meteredOperations": 30419
+          "meteredOperations": 32211
         }
       }
     },
@@ -731,16 +731,16 @@
         "shaping",
         "unicode"
       ],
-      "wasmBytes": 73097,
+      "wasmBytes": 74861,
       "initialPages": 17,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 7956
+          "meteredOperations": 8578
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 7042
+          "meteredOperations": 7568
         },
         "bidi": {
           "inputChars": 19,
@@ -748,7 +748,7 @@
         },
         "shaping": {
           "inputChars": 87,
-          "meteredOperations": 28116
+          "meteredOperations": 29908
         }
       }
     },
@@ -757,16 +757,16 @@
         "bidi",
         "unicode"
       ],
-      "wasmBytes": 26737,
+      "wasmBytes": 26999,
       "initialPages": 17,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 7405
+          "meteredOperations": 7821
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 6688
+          "meteredOperations": 7040
         },
         "bidi": {
           "inputChars": 19,
@@ -778,16 +778,16 @@
       "features": [
         "unicode"
       ],
-      "wasmBytes": 19800,
+      "wasmBytes": 20083,
       "initialPages": 17,
       "work": {
         "core": {
           "inputChars": 87,
-          "meteredOperations": 7405
+          "meteredOperations": 7821
         },
         "unicode": {
           "inputChars": 87,
-          "meteredOperations": 6514
+          "meteredOperations": 6866
         }
       }
     }

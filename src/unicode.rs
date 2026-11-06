@@ -152,14 +152,33 @@ pub fn line_breaks(text: &str) -> LineBreaks<'_> {
     }
 }
 
+pub(crate) fn hard_break_len(text: &str) -> usize {
+    match text.as_bytes() {
+        [b'\r', b'\n', ..] => 2,
+        [b'\r' | b'\n', ..] => 1,
+        _ => 0,
+    }
+}
+
+#[cfg(feature = "shaping")]
+pub(crate) fn is_hard_break(text: &str) -> bool {
+    let len = hard_break_len(text);
+    len != 0 && len == text.len()
+}
+
 impl Iterator for LineBreaks<'_> {
     type Item = LineBreak;
 
     fn next(&mut self) -> Option<Self::Item> {
         while let Some((start, character)) = self.chars.next() {
-            let offset = start + character.len_utf8();
+            let mut offset = start + character.len_utf8();
             let next = self.chars.peek().map(|(_, next)| *next);
-            let kind = if character == '\n' || character == '\r' && next != Some('\n') {
+            let separator = hard_break_len(&self.text[start..]);
+            let kind = if separator != 0 {
+                if separator == 2 {
+                    self.chars.next();
+                    offset = start + separator;
+                }
                 Some(LineBreakKind::Mandatory)
             } else if character == '\u{200B}' {
                 Some(LineBreakKind::Allowed)

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Paragraph separators bypass font coverage and both shaping passes. LF, CR and CRLF retain their source ranges without producing missing glyphs or contributing width.
+
 ## [0.3.3] - 2026-09-25
 
 ### Added

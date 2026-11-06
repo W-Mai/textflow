@@ -507,6 +507,9 @@ pub struct CaretStop {
     pub bidi_level: u8,
 }
 
+/// Font coverage and glyph shaping for drawable text spans.
+///
+/// Paragraph layout handles LF, CR and CRLF without passing those separator spans to providers.
 pub trait Typeface {
     fn id(&self) -> FontId;
     fn metrics(&self) -> Result<FontMetrics, FontAccessError>;

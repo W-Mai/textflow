@@ -4,7 +4,8 @@ use crate::shaping::{
     PositionedGlyph, ShapeError, ShapeRequest, ShapedGlyph, ShapedRun, TextRange, Typeface,
 };
 use crate::unicode::{
-    graphemes, line_breaks, script_runs, LineBreakKind, LineBreakProvider, LineBreaks, Script,
+    graphemes, hard_break_len, is_hard_break, line_breaks, script_runs, LineBreakKind,
+    LineBreakProvider, LineBreaks, Script,
 };
 use core::iter::Peekable;
 
@@ -148,6 +149,15 @@ impl<'a> LogicalRuns<'a> {
                 for cluster in graphemes(&text[script_start..script_end]) {
                     let start = script_start + cluster.range.start;
                     let end = script_start + cluster.range.end;
+                    if is_hard_break(cluster.text) {
+                        writer.push_break(LogicalRun {
+                            text: TextRange::new(start as u32, end as u32),
+                            typeface: 0,
+                            script: script_run.script,
+                            bidi_level: bidi_run.level,
+                        });
+                        continue;
+                    }
                     let typeface = select_typeface(cluster.text, typefaces)?;
                     writer.push(LogicalRun {
                         text: TextRange::new(start as u32, end as u32),
@@ -189,6 +199,15 @@ impl<'a> LogicalRuns<'a> {
                 return Err(LayoutError::InvalidRun);
             };
             let range = logical.text.start as usize..logical.text.end as usize;
+            if is_hard_break(&text[range.clone()]) {
+                runs[run_index] = GlyphRun {
+                    text: logical.text,
+                    glyphs: TextRange::new(glyph_count as u32, glyph_count as u32),
+                    font_id: typeface.id(),
+                    bidi_level: logical.bidi_level,
+                };
+                continue;
+            }
             let request = ShapeRequest::new(
                 text,
                 range,
@@ -320,7 +339,13 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
         let truncates_lines = self.options.overflow == Overflow::Ellipsis
             && line_count > 0
             && (broken.truncated || line_count < broken.lines.len());
-        self.preflight(input.logical, broken, line_count, truncates_lines)?;
+        self.preflight(
+            input.text,
+            input.logical,
+            broken,
+            line_count,
+            truncates_lines,
+        )?;
         for (line_index, broken_line) in broken.lines[..line_count].iter().enumerate() {
             if truncates_lines && line_index + 1 == line_count {
                 self.push_ellipsized_line(input, line_index, *broken_line)?;
@@ -347,6 +372,7 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
 
     fn preflight(
         &self,
+        text: &str,
         logical: &[LogicalRun],
         broken: &BrokenLines<'_, '_>,
         line_count: usize,
@@ -365,7 +391,10 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
             .try_fold(0usize, |count, line| {
                 let line_runs = logical
                     .iter()
-                    .filter(|run| intersection(run.text, line.text).is_some())
+                    .filter(|run| {
+                        intersection(run.text, line.text).is_some()
+                            && !is_hard_break(&text[run.text.start as usize..run.text.end as usize])
+                    })
                     .count();
                 count
                     .checked_add(line_runs)
@@ -392,7 +421,7 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
         synthetic: Option<SyntheticRun>,
     ) -> Result<(), LayoutError> {
         let line_run_start = self.run_count;
-        self.append_visual_runs(input.logical, input.typefaces, broken)?;
+        self.append_visual_runs(input.text, input.logical, input.typefaces, broken)?;
         reorder_visual_runs(&mut self.buffers.runs[line_run_start..self.run_count]);
         if let Some(synthetic) = synthetic {
             self.insert_synthetic_run(line_run_start, synthetic)?;
@@ -710,11 +739,15 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
 
     fn append_visual_runs(
         &mut self,
+        source: &str,
         logical: &[LogicalRun],
         typefaces: &[&dyn Typeface],
         broken: BrokenLine,
     ) -> Result<(), LayoutError> {
         for logical in logical {
+            if is_hard_break(&source[logical.text.start as usize..logical.text.end as usize]) {
+                continue;
+            }
             let Some(text) = intersection(logical.text, broken.text) else {
                 continue;
             };
@@ -768,7 +801,7 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
             (
                 input.text,
                 visual.text.start as usize..visual.text.end as usize,
-                line_edges(visual.text, line.text),
+                line_edges(visual.text, drawable_line(input.text, line.text)),
             )
         };
         let request = ShapeRequest::new(
@@ -858,6 +891,22 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
     }
 }
 
+fn drawable_line(text: &str, mut line: TextRange) -> TextRange {
+    for bytes in [2, 1] {
+        if line.end - line.start >= bytes {
+            let start = line.end - bytes;
+            if text
+                .get(start as usize..line.end as usize)
+                .is_some_and(is_hard_break)
+            {
+                line.end = start;
+                break;
+            }
+        }
+    }
+    line
+}
+
 fn line_edges(run: TextRange, line: TextRange) -> LineEdges {
     match (run.start == line.start, run.end == line.end) {
         (true, true) => LineEdges::BOTH,
@@ -873,7 +922,9 @@ fn spacing_after(
     paragraph: TextRange,
     spacing: TextSpacing,
 ) -> Result<i32, LayoutError> {
-    if cluster.end >= paragraph.end {
+    if cluster.end >= paragraph.end
+        || hard_break_len(&text[cluster.end as usize..paragraph.end as usize]) != 0
+    {
         return Ok(0);
     }
     cluster_spacing(text, cluster, spacing)
@@ -1020,6 +1071,11 @@ impl<'a> LogicalRunWriter<'a> {
             output: SliceWriter::new(output),
             last: None,
         }
+    }
+
+    fn push_break(&mut self, run: LogicalRun) {
+        self.output.push(run);
+        self.last = None;
     }
 
     fn push(&mut self, run: LogicalRun) {

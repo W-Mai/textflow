@@ -98,13 +98,18 @@ fn prepared_workspace_does_not_allocate_for_first_or_changed_text() {
     ALLOCATIONS.with(|count| count.set(0));
     COUNTING.with(|enabled| enabled.set(true));
     for index in 0..20_000 {
-        let text = if index % 2 == 0 { "ab cd" } else { "99 ms" };
+        let (text, glyph_count) = match index % 4 {
+            0 => ("ab cd", 5),
+            1 => ("99 ms", 5),
+            2 => ("\r\n\n", 0),
+            _ => ("A\r\nB\n", 2),
+        };
         let mut output = LayoutOutput::new(&mut glyphs, &mut runs, &mut lines, &mut carets);
         let layout = TextFlow::new(text, 3)
             .with_line_height(10)
             .layout_into(&typefaces, &mut workspace, &mut output)
             .unwrap();
-        assert_eq!(layout.glyphs().len(), 5);
+        assert_eq!(layout.glyphs().len(), glyph_count);
     }
     COUNTING.with(|enabled| enabled.set(false));
     assert_eq!(ALLOCATIONS.with(Cell::get), 0);

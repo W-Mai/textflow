@@ -435,6 +435,26 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
         for run_index in line_run_start..self.run_count {
             pen = self.shape_run(input, run_index, line_run_end, broken, pen)?;
         }
+        if self.caret_count == line_caret_start && synthetic.is_none() {
+            let count = self
+                .caret_count
+                .checked_add(1)
+                .ok_or(LayoutError::CoordinateOverflow)?;
+            if count > u32::MAX as usize {
+                return Err(LayoutError::CoordinateOverflow);
+            }
+            let slot = self
+                .buffers
+                .carets
+                .get_mut(self.caret_count)
+                .ok_or(LayoutError::InsufficientCaretCapacity { minimum: count })?;
+            *slot = CaretStop {
+                text_offset: broken.text.start,
+                position: origin,
+                bidi_level: u8::from(self.options.direction == Direction::RightToLeft),
+            };
+            self.caret_count = count;
+        }
         let mut advance = pen
             .x
             .checked_sub(origin.x)
@@ -1462,6 +1482,9 @@ impl<'shaped, 'glyphs, 'text, 'output> LineBreaker<'shaped, 'glyphs, 'text, 'out
                         self.emit(cluster.start, width_before, LineEnd::Wrap)?;
                     } else if self.line_start == cluster.start
                         && self.shaped.is_safe_break(cluster.end)
+                        && hard_break_len(
+                            &self.text[cluster.end as usize..self.paragraph.end as usize],
+                        ) == 0
                     {
                         self.emit(cluster.end, self.width, LineEnd::Wrap)?;
                     }
@@ -1469,7 +1492,12 @@ impl<'shaped, 'glyphs, 'text, 'output> LineBreaker<'shaped, 'glyphs, 'text, 'out
                 WrapMode::Grapheme if width_before > 0 && cluster.start > self.line_start => {
                     self.emit(cluster.start, width_before, LineEnd::Wrap)?;
                 }
-                WrapMode::Grapheme if self.line_start == cluster.start => {
+                WrapMode::Grapheme
+                    if self.line_start == cluster.start
+                        && hard_break_len(
+                            &self.text[cluster.end as usize..self.paragraph.end as usize],
+                        ) == 0 =>
+                {
                     self.emit(cluster.end, self.width, LineEnd::Wrap)?;
                 }
                 WrapMode::Grapheme => {}
@@ -1578,6 +1606,17 @@ impl<'shaped, 'glyphs, 'text, 'output> LineBreaker<'shaped, 'glyphs, 'text, 'out
             self.emit(self.paragraph.end, self.width, LineEnd::Paragraph)?;
         } else if self.line_start < self.paragraph.end {
             self.truncated = true;
+        }
+        if drawable_line(self.text, self.paragraph).end < self.paragraph.end {
+            if self.line < self.max_lines {
+                self.writer.push(BrokenLine {
+                    text: TextRange::new(self.paragraph.end, self.paragraph.end),
+                    advance: 0,
+                    end: LineEnd::Paragraph,
+                });
+            } else {
+                self.truncated = true;
+            }
         }
         let lines = self.writer.finish()?;
         Ok(BrokenLines {

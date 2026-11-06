@@ -53,6 +53,8 @@ let lines = TextFlow::new(text, 12)
 assert_eq!(lines, ["A small UI", "can still", "set type", "well."]);
 ```
 
+Explicit LF, CR and CRLF separators retain original UTF-8 offsets and produce line boundaries without font glyphs. Leading, consecutive and terminal separators retain blank lines and their caret positions. CRLF is one break with no intermediate caret. Layout, run and caret capacities remain caller-controlled.
+
 Enable `shaping` and pass a font adapter implementing `Typeface` for positioned text:
 
 ```rust

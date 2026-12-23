@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-23
+
+### Added
+
+- `CellWidth`, `AmbiguousWidth`, `WidthStability`, `display_width`, and `display_width_with` measure monospace and terminal display columns for CJK, fullwidth forms, Emoji sequences, and ambiguous symbols while keeping box-drawing and Braille glyphs strictly 1 column wide.
+- `Graphemes` implements `DoubleEndedIterator` and `FusedIterator`; `Grapheme` implements `AsRef<str>` with `cell_width` / `cell_width_with`; and `is_grapheme_boundary`, `floor_grapheme_boundary`, `ceil_grapheme_boundary`, `prev_grapheme_boundary`, and `next_grapheme_boundary` provide O(1)-amortized cluster boundary navigation.
+- Zero-division-safe `TabStops` (`None` / `Uniform(NonZeroUsize)`) and `TextFlow::with_tab_stops` / `LayoutOptions::with_tab_stops` add pen-position-aware `\t` expansion across both monospace `Lines` and shaped `ParagraphLayout` (including glyph advances, wrapping, and caret stops).
+
+### Fixed
+
+- Emoji skin-tone modifiers (`U+1F3FB..=U+1F3FF`) are classified as `Extend` before `ExtendedPictographic`, preventing UAX #29 cluster splits on skin-tone emoji such as `👍🏽`.
+- `LineBreaks` (`FusedIterator`) never emits `Allowed` line-break opportunities inside extended grapheme clusters (such as ZWJ or skin-tone sequences) and recognizes fullwidth ASCII/punctuation forms as wide.
+
 ## [0.3.4] - 2026-11-06
 
 ### Fixed

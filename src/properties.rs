@@ -144,15 +144,15 @@ impl CellWidth {
                 stability: WidthStability::TerminalDependent,
             };
         }
+        if has_wide {
+            return Self::WIDE;
+        }
         // Text presentation selector (VS15) without ZWJ narrows emoji to 1 column.
         if has_vs15 {
             return Self {
                 cols: 1,
                 stability: WidthStability::TerminalDependent,
             };
-        }
-        if has_wide {
-            return Self::WIDE;
         }
         if has_emoji_pres || regional_count == 1 {
             return Self {

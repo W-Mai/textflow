@@ -290,3 +290,31 @@ fn tab_stops_align_shaped_glyphs_and_carets_to_pen_position() {
     let caret_xs: Vec<i32> = layout.carets().iter().map(|c| c.position.x).collect();
     assert_eq!(caret_xs, [0, 1, 4, 5, 6, 8, 9]);
 }
+
+#[test]
+fn tab_stops_measure_relative_to_nonzero_origin_and_wrapped_lines() {
+    let face = StrictTypeface::default();
+    let mut scratch = LayoutScratch::<8, 16, 4, 24>::new();
+    // With origin.x = 100 and TabStops::uniform(4):
+    //   "A\tB" -> 'A' at x=100 (rel 0, adv 1), '\t' at x=101 (rel 1, adv 3), 'B' at x=104 (rel 4, adv 1).
+    let layout = TextFlow::new("A\tB", 40)
+        .with_origin(FlowPoint { x: 100, y: 20 })
+        .with_tab_stops(textflow::TabStops::uniform(4))
+        .layout_with_scratch(&[&face], &mut scratch)
+        .unwrap();
+    let xs: Vec<(i32, i32)> = layout
+        .glyphs()
+        .iter()
+        .map(|g| (g.origin.x, g.advance.x))
+        .collect();
+    assert_eq!(xs, [(100, 1), (101, 3), (104, 1)]);
+
+    // Wrapping with tab stops resets the pen to 0 on the next line.
+    let mut wrap_scratch = LayoutScratch::<8, 16, 4, 24>::new();
+    let wrapped = TextFlow::new("ABCD\nA\tB", 8)
+        .with_tab_stops(textflow::TabStops::uniform(4))
+        .layout_with_scratch(&[&face], &mut wrap_scratch)
+        .unwrap();
+    assert_eq!(wrapped.lines().len(), 2);
+    assert_eq!(wrapped.lines()[1].advance(), 5);
+}

@@ -142,11 +142,11 @@ fn next_cluster_end(text: &str, start: usize, limit: usize) -> usize {
 fn safe_grapheme_anchor(text: &str, lower: usize, offset: usize) -> usize {
     let slice = &text[lower..offset];
     let mut rev = slice.char_indices().rev();
-    let Some((first_rel, mut next_ch)) = rev.next() else {
+    let Some((first_rel, first_ch)) = rev.next() else {
         return lower;
     };
     let mut next_pos = lower + first_rel;
-    let mut next_class = grapheme_class(next_ch);
+    let mut next_class = grapheme_class(first_ch);
 
     for (rel, prev_ch) in rev {
         let prev_class = grapheme_class(prev_ch);
@@ -162,8 +162,6 @@ fn safe_grapheme_anchor(text: &str, lower: usize, offset: usize) -> usize {
         if guaranteed_break {
             return next_pos;
         }
-        next_ch = prev_ch;
-        let _ = next_ch;
         next_pos = lower + rel;
         next_class = prev_class;
     }
@@ -284,7 +282,11 @@ pub fn ceil_grapheme_boundary(text: &str, offset: usize) -> usize {
         return text.len();
     }
     let target = floor_char(text, offset);
-    let anchor = safe_grapheme_anchor(text, 0, target.max(1));
+    let anchor = if target == 0 {
+        0
+    } else {
+        safe_grapheme_anchor(text, 0, target)
+    };
     let mut cursor = anchor;
     while cursor < offset {
         cursor = next_cluster_end(text, cursor, text.len());
@@ -300,18 +302,18 @@ pub fn prev_grapheme_boundary(text: &str, offset: usize) -> Option<usize> {
     if offset == 0 || text.is_empty() {
         return None;
     }
-    let target = if offset > text.len() {
-        text.len()
-    } else {
-        floor_char(text, offset)
-    };
-    if target == 0 {
-        return Some(0);
+    if offset > text.len() {
+        return Some(text.len());
     }
-    let anchor = safe_grapheme_anchor(text, 0, target);
+    let target = floor_char(text, offset);
+    let anchor = if target == 0 {
+        0
+    } else {
+        safe_grapheme_anchor(text, 0, target)
+    };
     let mut cursor = anchor;
     let mut prev = anchor;
-    while cursor < target {
+    while cursor < offset {
         prev = cursor;
         cursor = next_cluster_end(text, cursor, text.len());
     }
@@ -795,6 +797,47 @@ mod tests {
     }
 
     #[test]
+    fn boundary_functions_handle_multibyte_leading_clusters_and_out_of_bounds() {
+        for text in ["", "你好", "👍🏽", "🇨🇳🇺🇸", "👨‍👩‍👧‍👦a", "e\u{0301}"]
+        {
+            let expected: Vec<usize> = core::iter::once(0)
+                .chain(graphemes(text).map(|g| g.range.end))
+                .collect();
+            for pos in 0..=text.len() + 2 {
+                let is_b = is_grapheme_boundary(text, pos);
+                assert_eq!(
+                    is_b,
+                    pos <= text.len() && expected.contains(&pos),
+                    "is_grapheme_boundary({text:?}, {pos})"
+                );
+                let floored = floor_grapheme_boundary(text, pos);
+                let expected_floor = *expected.iter().rfind(|&&b| b <= pos).unwrap();
+                assert_eq!(floored, expected_floor, "floor({text:?}, {pos})");
+
+                let ceiled = ceil_grapheme_boundary(text, pos);
+                let expected_ceil = expected
+                    .iter()
+                    .copied()
+                    .find(|&b| b >= pos)
+                    .unwrap_or(text.len());
+                assert_eq!(ceiled, expected_ceil, "ceil({text:?}, {pos})");
+
+                let prev = prev_grapheme_boundary(text, pos);
+                let expected_prev = if pos == 0 || text.is_empty() {
+                    None
+                } else {
+                    expected.iter().copied().rfind(|&b| b < pos)
+                };
+                assert_eq!(prev, expected_prev, "prev({text:?}, {pos})");
+
+                let next = next_grapheme_boundary(text, pos);
+                let expected_next = expected.iter().copied().find(|&b| b > pos);
+                assert_eq!(next, expected_next, "next({text:?}, {pos})");
+            }
+        }
+    }
+
+    #[test]
     fn cell_width_handles_cjk_fullwidth_emoji_ambiguous_and_box_drawing() {
         assert_eq!(CellWidth::of("a"), CellWidth::NARROW);
         assert_eq!(CellWidth::of("中"), CellWidth::WIDE);
@@ -804,6 +847,11 @@ mod tests {
         assert_eq!(CellWidth::of("a\u{0301}"), CellWidth::NARROW);
         assert_eq!(CellWidth::of("\u{0301}"), CellWidth::ZERO);
         assert_eq!(CellWidth::of("\n"), CellWidth::ZERO);
+        assert_eq!(CellWidth::of("\r\n"), CellWidth::ZERO);
+        assert_eq!(CellWidth::of("\t"), CellWidth::ZERO);
+        assert_eq!(CellWidth::of("中\u{FE0E}"), CellWidth::WIDE);
+        assert_eq!(crate::TabStops::uniform(0), crate::TabStops::None);
+        assert_eq!(crate::TabStops::None.advance_from(3), None);
 
         // Emoji & terminal-dependent clusters.
         assert_eq!(CellWidth::of("👍🏽").cols(), 2);

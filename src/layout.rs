@@ -10,6 +10,7 @@ use crate::unicode::{
 use core::iter::Peekable;
 
 use crate::buffer::SliceWriter;
+use crate::TabStops;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LogicalRun {
@@ -433,7 +434,7 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
         let mut pen = origin;
         let line_run_end = self.run_count;
         for run_index in line_run_start..self.run_count {
-            pen = self.shape_run(input, run_index, line_run_end, broken, pen)?;
+            pen = self.shape_run(input, run_index, line_run_end, broken, origin.x, pen)?;
         }
         if self.caret_count == line_caret_start && synthetic.is_none() {
             let count = self
@@ -556,6 +557,7 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
             line.text,
             content_limit,
             self.options.spacing,
+            self.options.tab_stops,
         )?;
         loop {
             let counts = (self.run_count, self.glyph_count, self.caret_count);
@@ -808,6 +810,7 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
         run_index: usize,
         line_run_end: usize,
         line: BrokenLine,
+        line_origin_x: i32,
         origin: FlowPoint,
     ) -> Result<FlowPoint, LayoutError> {
         let mut visual = self.buffers.runs[run_index];
@@ -849,10 +852,16 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
         {
             return Err(LayoutError::InvalidTypefaceOutput { run: run_index });
         }
-        apply_spacing(
+        let rel_pen = origin
+            .x
+            .checked_sub(line_origin_x)
+            .ok_or(LayoutError::CoordinateOverflow)?;
+        apply_spacing_and_tabs(
             text,
             run_index + 1 < line_run_end,
             self.options.spacing,
+            self.options.tab_stops,
+            rel_pen,
             &mut self.buffers.scratch[..count],
         )?;
         if visual.synthetic {
@@ -950,10 +959,26 @@ fn spacing_after(
     cluster_spacing(text, cluster, spacing)
 }
 
-fn apply_spacing(
+fn tab_advance_i32(stops: TabStops, pen_x: i32) -> Result<Option<i32>, LayoutError> {
+    let pen = usize::try_from(pen_x.max(0)).map_err(|_| LayoutError::CoordinateOverflow)?;
+    match stops.advance_from(pen) {
+        Some(adv) => i32::try_from(adv)
+            .map(Some)
+            .map_err(|_| LayoutError::CoordinateOverflow),
+        None => Ok(None),
+    }
+}
+
+fn is_tab_cluster(text: &str, cluster: TextRange) -> bool {
+    text.get(cluster.start as usize..cluster.end as usize) == Some("\t")
+}
+
+fn apply_spacing_and_tabs(
     text: &str,
     has_following_run: bool,
     spacing: TextSpacing,
+    tab_stops: TabStops,
+    mut pen_x: i32,
     glyphs: &mut [ShapedGlyph],
 ) -> Result<(), LayoutError> {
     let mut start = 0;
@@ -963,12 +988,30 @@ fn apply_spacing(
         while end < glyphs.len() && glyphs[end].cluster == cluster {
             end += 1;
         }
+        if is_tab_cluster(text, cluster) {
+            if let Some(tab_adv) = tab_advance_i32(tab_stops, pen_x)? {
+                glyphs[start].advance.x = tab_adv;
+                for extra_glyph in &mut glyphs[start + 1..end] {
+                    extra_glyph.advance.x = 0;
+                }
+                pen_x = pen_x
+                    .checked_add(tab_adv)
+                    .ok_or(LayoutError::CoordinateOverflow)?;
+                start = end;
+                continue;
+            }
+        }
         if end < glyphs.len() || has_following_run {
             let extra = cluster_spacing(text, cluster, spacing)?;
             glyphs[end - 1].advance.x = glyphs[end - 1]
                 .advance
                 .x
                 .checked_add(extra)
+                .ok_or(LayoutError::CoordinateOverflow)?;
+        }
+        for glyph in &glyphs[start..end] {
+            pen_x = pen_x
+                .checked_add(glyph.advance.x)
                 .ok_or(LayoutError::CoordinateOverflow)?;
         }
         start = end;
@@ -1023,6 +1066,7 @@ fn fit_prefix(
     line: TextRange,
     max_width: i32,
     spacing: TextSpacing,
+    tab_stops: TabStops,
 ) -> Result<u32, LayoutError> {
     let mut glyphs = LogicalGlyphs::new(shaped).peekable();
     let mut width = 0i32;
@@ -1042,9 +1086,19 @@ fn fit_prefix(
         if cluster.start < line.start || cluster.end > line.end {
             continue;
         }
-        advance = advance
-            .checked_add(cluster_spacing(text, cluster, spacing)?)
-            .ok_or(LayoutError::CoordinateOverflow)?;
+        if is_tab_cluster(text, cluster) {
+            if let Some(tab_adv) = tab_advance_i32(tab_stops, width)? {
+                advance = tab_adv;
+            } else {
+                advance = advance
+                    .checked_add(cluster_spacing(text, cluster, spacing)?)
+                    .ok_or(LayoutError::CoordinateOverflow)?;
+            }
+        } else {
+            advance = advance
+                .checked_add(cluster_spacing(text, cluster, spacing)?)
+                .ok_or(LayoutError::CoordinateOverflow)?;
+        }
         let next = width
             .checked_add(advance)
             .ok_or(LayoutError::CoordinateOverflow)?;
@@ -1291,6 +1345,7 @@ pub(crate) struct BreakConfig<'a> {
     pub(crate) max_width: i32,
     pub(crate) mode: WrapMode,
     pub(crate) spacing: TextSpacing,
+    pub(crate) tab_stops: TabStops,
     pub(crate) breaks: Option<&'a dyn LineBreakProvider>,
     pub(crate) widths: Option<&'a dyn LineWidthProvider>,
     pub(crate) max_lines: usize,
@@ -1303,6 +1358,7 @@ impl<'a> BreakConfig<'a> {
             max_width,
             mode,
             spacing,
+            tab_stops: TabStops::None,
             breaks: None,
             widths: None,
             max_lines: usize::MAX,
@@ -1409,6 +1465,7 @@ struct LineBreaker<'shaped, 'glyphs, 'text, 'output> {
     paragraph: TextRange,
     max_width: i32,
     mode: WrapMode,
+    tab_stops: TabStops,
     breaks: Peekable<LineBreaks<'text>>,
     provider: Option<&'text dyn LineBreakProvider>,
     widths: Option<&'text dyn LineWidthProvider>,
@@ -1435,6 +1492,7 @@ impl<'shaped, 'glyphs, 'text, 'output> LineBreaker<'shaped, 'glyphs, 'text, 'out
             paragraph: shaped.text,
             max_width: config.max_width,
             mode: config.mode,
+            tab_stops: config.tab_stops,
             breaks,
             provider: config.breaks,
             widths: config.widths,
@@ -1459,12 +1517,19 @@ impl<'shaped, 'glyphs, 'text, 'output> LineBreaker<'shaped, 'glyphs, 'text, 'out
             return Ok(());
         }
         let width_before = self.width;
+        let is_tab = is_tab_cluster(self.text, cluster);
+        let effective_advance = if is_tab {
+            tab_advance_i32(self.tab_stops, width_before)?.unwrap_or(advance)
+        } else {
+            advance
+        };
         self.width = self
             .width
-            .checked_add(advance)
+            .checked_add(effective_advance)
             .ok_or(LayoutError::CoordinateOverflow)?;
         let line_width = self.line_width()?;
         if self.width > line_width {
+            let prev_line = self.line;
             match self.mode {
                 WrapMode::NoWrap => {}
                 WrapMode::Word => {
@@ -1501,6 +1566,11 @@ impl<'shaped, 'glyphs, 'text, 'output> LineBreaker<'shaped, 'glyphs, 'text, 'out
                     self.emit(cluster.end, self.width, LineEnd::Wrap)?;
                 }
                 WrapMode::Grapheme => {}
+            }
+            if is_tab && self.line > prev_line && self.line_start == cluster.start {
+                if let Some(fresh_tab) = tab_advance_i32(self.tab_stops, 0)? {
+                    self.width = fresh_tab;
+                }
             }
         }
         self.take_breaks_through(cluster.end)?;
@@ -1654,6 +1724,7 @@ pub struct LayoutOptions {
     pub origin: FlowPoint,
     pub line_height: i32,
     pub spacing: TextSpacing,
+    pub tab_stops: TabStops,
     pub width: Option<i32>,
     pub alignment: Alignment,
     pub direction: Direction,
@@ -1667,6 +1738,7 @@ impl LayoutOptions {
             origin: FlowPoint { x: 0, y: 0 },
             line_height,
             spacing: TextSpacing { letter: 0, word: 0 },
+            tab_stops: TabStops::None,
             width: None,
             alignment: Alignment::Start,
             direction: Direction::LeftToRight,
@@ -1682,6 +1754,11 @@ impl LayoutOptions {
 
     pub const fn with_spacing(mut self, spacing: TextSpacing) -> Self {
         self.spacing = spacing;
+        self
+    }
+
+    pub const fn with_tab_stops(mut self, tab_stops: TabStops) -> Self {
+        self.tab_stops = tab_stops;
         self
     }
 
@@ -1822,6 +1899,7 @@ impl<const RUNS: usize, const GLYPHS: usize, const LINES: usize, const CARETS: u
                 max_width,
                 mode: flow.wrap,
                 spacing,
+                tab_stops: flow.tab_stops,
                 breaks: flow.line_break_provider,
                 widths: flow.line_width_provider,
                 max_lines: flow.max_lines,
@@ -3017,6 +3095,7 @@ mod tests {
                 TextRange::new(0, 3),
                 2,
                 TextSpacing::default(),
+                TabStops::None,
             )
             .unwrap(),
             1

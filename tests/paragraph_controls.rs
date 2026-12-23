@@ -261,3 +261,32 @@ fn source_less_mandatory_breaks_preserve_all_visible_characters() {
     assert_eq!(layout.glyphs().len(), 2);
     assert_eq!(layout.glyphs()[1].glyph_id(), GlyphId::new('B' as u16));
 }
+
+#[test]
+fn tab_stops_align_shaped_glyphs_and_carets_to_pen_position() {
+    let face = StrictTypeface::default();
+    let mut scratch = LayoutScratch::<8, 16, 4, 24>::new();
+    // Each ASCII glyph has advance 1.
+    // "A\tBC\tD" with TabStops::uniform(4):
+    //   'A'  at x=0, adv=1
+    //   '\t' at x=1, adv=3 -> next stop x=4
+    //   'B'  at x=4, adv=1
+    //   'C'  at x=5, adv=1
+    //   '\t' at x=6, adv=2 -> next stop x=8
+    //   'D'  at x=8, adv=1 -> total advance = 9
+    let layout = TextFlow::new("A\tBC\tD", 40)
+        .with_tab_stops(textflow::TabStops::uniform(4))
+        .layout_with_scratch(&[&face], &mut scratch)
+        .unwrap();
+    assert_eq!(layout.lines().len(), 1);
+    assert_eq!(layout.lines()[0].advance(), 9);
+    let xs: Vec<(i32, i32)> = layout
+        .glyphs()
+        .iter()
+        .map(|g| (g.origin.x, g.advance.x))
+        .collect();
+    assert_eq!(xs, [(0, 1), (1, 3), (4, 1), (5, 1), (6, 2), (8, 1)]);
+
+    let caret_xs: Vec<i32> = layout.carets().iter().map(|c| c.position.x).collect();
+    assert_eq!(caret_xs, [0, 1, 4, 5, 6, 8, 9]);
+}

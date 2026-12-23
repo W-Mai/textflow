@@ -1,5 +1,6 @@
-use crate::properties::{display_width, is_open_punctuation};
+use crate::properties::{is_open_punctuation, CellWidth};
 use crate::unicode::{graphemes, line_breaks, LineBreakKind};
+use crate::TabStops;
 use core::ops::Range;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,17 +43,22 @@ pub(crate) struct Lines<'a> {
     text: &'a str,
     cursor: usize,
     max_width: usize,
-    tab_width: usize,
+    tab_stops: TabStops,
 }
 
 impl<'a> Lines<'a> {
-    pub(crate) const fn new(text: &'a str, max_width: usize, tab_width: usize) -> Self {
+    pub(crate) const fn new(text: &'a str, max_width: usize, tab_stops: TabStops) -> Self {
         Self {
             text,
             cursor: 0,
             max_width,
-            tab_width,
+            tab_stops,
         }
+    }
+
+    pub(crate) const fn with_tab_stops(mut self, tab_stops: TabStops) -> Self {
+        self.tab_stops = tab_stops;
+        self
     }
 
     fn next_start(&self) -> usize {
@@ -117,7 +123,12 @@ impl<'a> Iterator for Lines<'a> {
             }
             previous_open = open;
 
-            let next_width = width.saturating_add(display_width(cluster.text, self.tab_width));
+            let cluster_width = if cluster.text == "\t" {
+                self.tab_stops.advance_from(width).unwrap_or(1)
+            } else {
+                usize::from(CellWidth::of(cluster.text).cols())
+            };
+            let next_width = width.saturating_add(cluster_width);
             if next_width > self.max_width {
                 let whitespace = cluster.text.chars().all(char::is_whitespace);
                 let candidate = if whitespace {
@@ -194,7 +205,9 @@ mod tests {
     use std::prelude::v1::*;
 
     fn slices(text: &str, width: usize) -> Vec<&str> {
-        Lines::new(text, width, 4).map(|line| line.text()).collect()
+        Lines::new(text, width, TabStops::uniform(4))
+            .map(|line| line.text())
+            .collect()
     }
 
     #[test]
@@ -204,7 +217,7 @@ mod tests {
         for width in 0..=text.len() {
             let mut rendered = String::new();
             let mut count = 0;
-            for line in Lines::new(text, width, 4) {
+            for line in Lines::new(text, width, TabStops::uniform(4)) {
                 rendered.push_str(line.text());
                 count += 1;
             }
@@ -229,10 +242,26 @@ mod tests {
 
     #[test]
     fn reports_visible_range_and_width() {
-        let line = Lines::new("ab  cd", 3, 4).next().unwrap();
+        let line = Lines::new("ab  cd", 3, TabStops::uniform(4))
+            .next()
+            .unwrap();
 
         assert_eq!(line.text(), "ab");
         assert_eq!(line.range(), 0..2);
         assert_eq!(line.width(), 2);
+    }
+
+    #[test]
+    fn aligns_tabs_to_pen_aware_tab_stops() {
+        // "a" (col 1) + '\t' (jumps 3 -> col 4) + "b" (col 5)
+        let line = Lines::new("a\tb", 8, TabStops::uniform(4)).next().unwrap();
+        assert_eq!(line.text(), "a\tb");
+        assert_eq!(line.width(), 5);
+
+        // "abcd" (col 4) + '\t' (jumps 4 -> col 8) + "e" (col 9 -> wraps at max_width 8)
+        let lines: Vec<_> = Lines::new("abcd\te", 8, TabStops::uniform(4))
+            .map(|l| (l.text(), l.width()))
+            .collect();
+        assert_eq!(lines, [("abcd", 4), ("e", 1)]);
     }
 }

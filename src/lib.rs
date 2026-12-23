@@ -24,6 +24,8 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+use core::num::NonZeroUsize;
+
 use crate::line::Lines;
 
 #[cfg(feature = "shaping")]
@@ -31,6 +33,58 @@ pub use crate::layout::{
     Alignment, LayoutError, LayoutScratch, Overflow, ParagraphLayout, WrapMode,
 };
 pub use crate::line::Line;
+pub use crate::properties::{
+    display_width, display_width_with, AmbiguousWidth, CellWidth, WidthStability,
+};
+
+/// Pen-position-aware tab-stop alignment.
+///
+/// Expands `\t` to the next multiple of `step` units (monospace columns in
+/// [`TextFlow`]'s line iterator, or flow units in shaped [`ParagraphLayout`]).
+/// Uses [`NonZeroUsize`] so zero-step division is unrepresentable.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum TabStops {
+    /// No tab-stop expansion; `\t` uses its glyph or default width directly.
+    #[default]
+    None,
+    /// Advance `\t` to the next multiple of `step` units (`step >= 1`).
+    Uniform(NonZeroUsize),
+}
+
+impl TabStops {
+    /// Construct uniform tab stops every `step` units (`0` maps to [`Self::None`]).
+    #[inline]
+    #[must_use]
+    pub const fn uniform(step: usize) -> Self {
+        match NonZeroUsize::new(step) {
+            Some(step) => Self::Uniform(step),
+            None => Self::None,
+        }
+    }
+
+    /// Configured uniform step, or `None` when disabled.
+    #[inline]
+    #[must_use]
+    pub const fn step(self) -> Option<NonZeroUsize> {
+        match self {
+            Self::None => None,
+            Self::Uniform(step) => Some(step),
+        }
+    }
+
+    /// Advance from inline pen offset `pen` to the next tab stop (always `>= 1` when enabled).
+    #[inline]
+    #[must_use]
+    pub const fn advance_from(self, pen: usize) -> Option<usize> {
+        match self {
+            Self::None => None,
+            Self::Uniform(step) => {
+                let s = step.get();
+                Some(s - (pen % s))
+            }
+        }
+    }
+}
 
 #[cfg(feature = "shaping")]
 use crate::bidi::{BaseDirection, Direction};
@@ -103,6 +157,8 @@ pub struct TextFlow<'a> {
     max_lines: usize,
     #[cfg(feature = "shaping")]
     overflow: Overflow,
+    #[cfg(feature = "shaping")]
+    tab_stops: TabStops,
 }
 
 impl<'a> TextFlow<'a> {
@@ -116,7 +172,7 @@ impl<'a> TextFlow<'a> {
             width: Some(max_width),
             line_height: 0,
             line_spacing: 0,
-            lines: Lines::new(text, max_width, 4),
+            lines: Lines::new(text, max_width, TabStops::uniform(4)),
             #[cfg(feature = "shaping")]
             base_direction: BaseDirection::Auto,
             #[cfg(feature = "shaping")]
@@ -139,7 +195,19 @@ impl<'a> TextFlow<'a> {
             max_lines: usize::MAX,
             #[cfg(feature = "shaping")]
             overflow: Overflow::Clip,
+            #[cfg(feature = "shaping")]
+            tab_stops: TabStops::None,
         }
+    }
+
+    /// Configures pen-aware tab stops for both monospace line iteration and shaped layout.
+    pub const fn with_tab_stops(mut self, stops: TabStops) -> Self {
+        self.lines = self.lines.with_tab_stops(stops);
+        #[cfg(feature = "shaping")]
+        {
+            self.tab_stops = stops;
+        }
+        self
     }
 
     pub const fn with_line_height(mut self, line_height: usize) -> Self {
@@ -278,7 +346,8 @@ impl<'a> TextFlow<'a> {
             .with_alignment(self.alignment)
             .with_direction(direction)
             .with_max_lines(self.max_lines)
-            .with_overflow(self.overflow);
+            .with_overflow(self.overflow)
+            .with_tab_stops(self.tab_stops);
         match width {
             Some(width) => options.with_width(width),
             None => options,

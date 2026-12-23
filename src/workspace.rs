@@ -341,6 +341,7 @@ impl TextWorkspace {
                     max_width,
                     mode: flow.wrap,
                     spacing,
+                    tab_stops: flow.tab_stops,
                     breaks: flow.line_break_provider,
                     widths: flow.line_width_provider,
                     max_lines: flow.max_lines,

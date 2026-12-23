@@ -18,6 +18,27 @@ fn run(program: &str, args: &[&str], directory: &Path) -> Result<(), String> {
     }
 }
 
+fn node_supports_experimental_default_type() -> bool {
+    Command::new("node")
+        .args(["--experimental-default-type=module", "--eval", ""])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn run_budget(root: &Path, check_only: bool) -> Result<(), String> {
+    let mut args = Vec::new();
+    if node_supports_experimental_default_type() {
+        args.push("--experimental-default-type=module");
+    }
+    args.push("tools/budget.mjs");
+    if check_only {
+        args.push("--check");
+    }
+    run("node", &args, root)
+}
+
 fn prepare(root: &Path) -> Result<(), String> {
     let extractor = root.join("tools/extract-docs/Cargo.toml");
     let output = root.join("playground/web/data");
@@ -34,15 +55,7 @@ fn prepare(root: &Path) -> Result<(), String> {
         ],
         root,
     )?;
-    run(
-        "node",
-        &[
-            "--experimental-default-type=module",
-            "tools/budget.mjs",
-            "--check",
-        ],
-        root,
-    )?;
+    run_budget(root, true)?;
     run(
         "wasm-pack",
         &[
@@ -98,11 +111,7 @@ fn main() -> Result<(), String> {
             if args.next().is_some() || option.as_deref().is_some_and(|value| value != "--check") {
                 return Err("Usage: cargo xtask budget [--check]".into());
             }
-            let mut arguments = vec!["--experimental-default-type=module", "tools/budget.mjs"];
-            if option.is_some() {
-                arguments.push("--check");
-            }
-            run("node", &arguments, &root)
+            run_budget(&root, option.is_some())
         }
         _ => Err("Usage: cargo xtask [build|serve|check|budget]".into()),
     }

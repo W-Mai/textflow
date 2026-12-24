@@ -4,6 +4,7 @@ use crate::layout::{
     ParagraphLayout, TextSpacing, VisualRun,
 };
 use crate::shaping::{CaretStop, PositionedGlyph, ShapedGlyph, Typeface};
+use crate::workspace_math;
 use crate::TextFlow;
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -44,15 +45,20 @@ impl LayoutLimits {
     ///
     /// Final output and allocator bookkeeping are not included.
     pub fn buffer_bytes(self) -> Option<usize> {
-        let run_bytes = size_of::<BidiRun>()
-            .checked_add(size_of::<LogicalRun>())?
-            .checked_add(size_of::<GlyphRun>())?
-            .checked_mul(self.runs)?;
-        let glyph_bytes = size_of::<ShapedGlyph>().checked_mul(self.glyphs)?;
-        run_bytes
-            .checked_add(glyph_bytes)?
-            .checked_add(size_of::<ShapedGlyph>().checked_mul(self.scratch_glyphs)?)?
-            .checked_add(size_of::<BrokenLine>().checked_mul(self.lines)?)
+        workspace_math::total_buffer_bytes_6(
+            self.runs,
+            size_of::<BidiRun>(),
+            self.runs,
+            size_of::<LogicalRun>(),
+            self.runs,
+            size_of::<GlyphRun>(),
+            self.glyphs,
+            size_of::<ShapedGlyph>(),
+            self.scratch_glyphs,
+            size_of::<ShapedGlyph>(),
+            self.lines,
+            size_of::<BrokenLine>(),
+        )
     }
 }
 
@@ -334,29 +340,28 @@ impl TextWorkspace {
             letter: flow.letter_spacing,
             word: flow.word_spacing,
         };
+        let break_config = crate::layout::BreakConfig {
+            max_width,
+            mode: flow.wrap,
+            spacing,
+            tab_stops: flow.tab_stops,
+            breaks: flow.line_break_provider,
+            widths: flow.line_width_provider,
+            max_lines: flow.max_lines,
+        };
         let broken = shaped
-            .break_into_with_provider(
-                flow.text,
-                crate::layout::BreakConfig {
-                    max_width,
-                    mode: flow.wrap,
-                    spacing,
-                    tab_stops: flow.tab_stops,
-                    breaks: flow.line_break_provider,
-                    widths: flow.line_width_provider,
-                    max_lines: flow.max_lines,
-                },
-                &mut self.broken,
-            )
+            .break_into_with_provider(flow.text, &break_config, &mut self.broken)
             .map_err(map_break)?;
         let options = flow.layout_options(line_advance, bidi.direction(), width);
+        let paragraph_config =
+            crate::layout::ParagraphConfig::new(options, flow.line_width_provider);
         let layout = logical
             .layout_into(
                 flow.text,
                 typefaces,
                 flow.features,
                 &broken,
-                crate::layout::ParagraphConfig::new(options, flow.line_width_provider),
+                &paragraph_config,
                 LayoutBuffers::new(
                     &mut self.scratch,
                     &mut *output.glyphs,
@@ -379,12 +384,27 @@ impl TextWorkspace {
         })
     }
 
+    #[inline]
     fn prepare(&mut self, text: &str) -> Result<(), WorkspaceError> {
+        let upper = text.len().min(self.limits.glyphs);
+        let fits_cap = upper <= self.initial_glyphs.len()
+            && self.fixed_capacity.is_none_or(|c| upper <= c.glyphs);
+        if fits_cap && self.resident_bytes() <= self.limits.memory_bytes {
+            return Ok(());
+        }
+        self.prepare_slow(text)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_slow(&mut self, text: &str) -> Result<(), WorkspaceError> {
         let glyphs = text.chars().count();
         let initial = glyphs.min(self.limits.glyphs);
         self.grow(BufferKind::Glyphs, initial)
     }
 
+    #[cold]
+    #[inline(never)]
     fn grow(&mut self, kind: BufferKind, required: usize) -> Result<(), WorkspaceError> {
         let limit = match (kind, self.fixed_capacity) {
             (BufferKind::Runs, Some(capacity)) => capacity.runs,
@@ -398,6 +418,19 @@ impl TextWorkspace {
         };
         if required > limit {
             return Err(kind.limit_error(required, limit));
+        }
+        let current_len = match kind {
+            BufferKind::Runs => self
+                .bidi
+                .len()
+                .min(self.logical.len())
+                .min(self.initial_runs.len()),
+            BufferKind::Glyphs => self.initial_glyphs.len(),
+            BufferKind::Scratch => self.scratch.len(),
+            BufferKind::Lines => self.broken.len(),
+        };
+        if required <= current_len && self.resident_bytes() <= self.limits.memory_bytes {
+            return Ok(());
         }
         let projected = self
             .projected_bytes(kind, required)
@@ -433,17 +466,17 @@ impl TextWorkspace {
             BufferKind::Scratch => additional_bytes(&self.scratch, required)?,
             BufferKind::Lines => additional_bytes(&self.broken, required)?,
         };
-        self.resident_bytes().checked_add(added)
+        workspace_math::projected_total_bytes(self.resident_bytes(), added)
     }
 
     fn projected_capacity_bytes(&self, capacity: WorkspaceCapacity) -> Option<usize> {
-        self.resident_bytes()
-            .checked_add(additional_bytes(&self.bidi, capacity.runs)?)?
+        let added = additional_bytes(&self.bidi, capacity.runs)?
             .checked_add(additional_bytes(&self.logical, capacity.runs)?)?
             .checked_add(additional_bytes(&self.initial_runs, capacity.runs)?)?
             .checked_add(additional_bytes(&self.initial_glyphs, capacity.glyphs)?)?
             .checked_add(additional_bytes(&self.scratch, capacity.scratch_glyphs)?)?
-            .checked_add(additional_bytes(&self.broken, capacity.lines)?)
+            .checked_add(additional_bytes(&self.broken, capacity.lines)?)?;
+        workspace_math::projected_total_bytes(self.resident_bytes(), added)
     }
 }
 
@@ -527,498 +560,9 @@ fn vec_bytes<T>(values: &Vec<T>) -> usize {
 }
 
 fn additional_bytes<T>(values: &Vec<T>, required: usize) -> Option<usize> {
-    required
-        .saturating_sub(values.capacity())
-        .checked_mul(size_of::<T>())
+    workspace_math::additional_bytes_usize(values.capacity(), required, size_of::<T>())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::shaping::{
-        FlowPoint, FontAccessError, FontId, FontMetrics, GlyphId, GlyphSource, SimpleTypeface,
-    };
-
-    struct Source;
-
-    impl GlyphSource for Source {
-        fn id(&self) -> FontId {
-            FontId::new(1)
-        }
-
-        fn metrics(&self) -> Result<FontMetrics, FontAccessError> {
-            Ok(FontMetrics::default())
-        }
-
-        fn glyph_for(&self, character: char) -> Result<Option<GlyphId>, FontAccessError> {
-            Ok(Some(GlyphId::new(character as u16)))
-        }
-
-        fn glyph_advance(&self, _glyph: GlyphId) -> Result<FlowPoint, FontAccessError> {
-            Ok(FlowPoint { x: 1, y: 0 })
-        }
-    }
-
-    fn limits() -> LayoutLimits {
-        LayoutLimits {
-            text_bytes: 16,
-            runs: 4,
-            glyphs: 8,
-            scratch_glyphs: 4,
-            lines: 4,
-            memory_bytes: usize::MAX,
-        }
-    }
-
-    struct OutputStorage {
-        glyphs: [PositionedGlyph; 8],
-        runs: [VisualRun; 4],
-        lines: [LayoutLine; 4],
-        carets: [CaretStop; 12],
-    }
-
-    impl OutputStorage {
-        fn new() -> Self {
-            Self {
-                glyphs: [PositionedGlyph::default(); 8],
-                runs: [VisualRun::empty(); 4],
-                lines: [LayoutLine::empty(); 4],
-                carets: [CaretStop::default(); 12],
-            }
-        }
-
-        fn with_layout<R>(
-            &mut self,
-            flow: &TextFlow<'_>,
-            typefaces: &[&dyn Typeface],
-            workspace: &mut TextWorkspace,
-            inspect: impl FnOnce(ParagraphLayout<'_>) -> R,
-        ) -> Result<R, WorkspaceError> {
-            let mut output = LayoutOutput::new(
-                &mut self.glyphs,
-                &mut self.runs,
-                &mut self.lines,
-                &mut self.carets,
-            );
-            let layout = flow.layout_into(typefaces, workspace, &mut output)?;
-            Ok(inspect(layout))
-        }
-
-        fn error(
-            &mut self,
-            flow: &TextFlow<'_>,
-            typefaces: &[&dyn Typeface],
-            workspace: &mut TextWorkspace,
-        ) -> WorkspaceError {
-            let mut output = LayoutOutput::new(
-                &mut self.glyphs,
-                &mut self.runs,
-                &mut self.lines,
-                &mut self.carets,
-            );
-            match flow.layout_into(typefaces, workspace, &mut output) {
-                Ok(_) => panic!("layout unexpectedly succeeded"),
-                Err(error) => error,
-            }
-        }
-    }
-
-    #[test]
-    fn grows_private_buffers_lazily_and_reuses_them() {
-        let limits = limits();
-        let maximum = limits.buffer_bytes().unwrap();
-        let mut workspace = TextWorkspace::new(limits);
-        assert_eq!(workspace.resident_bytes(), 0);
-        let source = Source;
-        let typeface = SimpleTypeface::new(&source);
-        let typefaces: [&dyn Typeface; 1] = [&typeface];
-        let short = TextFlow::new("a", 3).with_line_height(10);
-        let mut output = OutputStorage::new();
-        output
-            .with_layout(&short, &typefaces, &mut workspace, |_| {})
-            .unwrap();
-        let short_resident = workspace.resident_bytes();
-        assert!(short_resident > 0 && short_resident < maximum);
-
-        let flow = TextFlow::new("ab cd", 3)
-            .with_line_height(10)
-            .with_line_spacing(2);
-        output
-            .with_layout(&flow, &typefaces, &mut workspace, |layout| {
-                assert_eq!(layout.lines().len(), 2);
-                assert_eq!(layout.glyphs().len(), 5);
-                assert_eq!(layout.lines()[1].origin().y, 12);
-            })
-            .unwrap();
-        let resident = workspace.resident_bytes();
-        assert!(resident > short_resident);
-        output
-            .with_layout(&flow, &typefaces, &mut workspace, |_| {})
-            .unwrap();
-        assert_eq!(workspace.resident_bytes(), resident);
-    }
-
-    #[test]
-    fn bounded_workspace_reserves_each_buffer_and_rejects_later_growth() {
-        let capacity = WorkspaceCapacity {
-            runs: 4,
-            glyphs: 8,
-            scratch_glyphs: 4,
-            lines: 4,
-        };
-        let mut workspace = TextWorkspace::try_new_bounded(limits(), capacity).unwrap();
-        let resident = workspace.resident_bytes();
-        assert!(resident > 0);
-        let source = Source;
-        let typeface = SimpleTypeface::new(&source);
-        let typefaces: [&dyn Typeface; 1] = [&typeface];
-        let mut output = OutputStorage::new();
-        for text in ["ab cd", "ef gh", "99 ms"] {
-            let flow = TextFlow::new(text, 3).with_line_height(10);
-            output
-                .with_layout(&flow, &typefaces, &mut workspace, |_| {})
-                .unwrap();
-        }
-        assert_eq!(workspace.resident_bytes(), resident);
-
-        let mut small = TextWorkspace::try_new_bounded(
-            limits(),
-            WorkspaceCapacity {
-                glyphs: 1,
-                ..capacity
-            },
-        )
-        .unwrap();
-        let before = small.resident_bytes();
-        let flow = TextFlow::new("ab", 3).with_line_height(10);
-        assert_eq!(
-            output.error(&flow, &typefaces, &mut small),
-            WorkspaceError::GlyphLimit {
-                required: 2,
-                limit: 1,
-            }
-        );
-        assert_eq!(small.resident_bytes(), before);
-    }
-
-    #[test]
-    fn bounded_reservation_validates_limits_and_budget_before_allocating() {
-        let capacity = WorkspaceCapacity {
-            runs: 4,
-            glyphs: 8,
-            scratch_glyphs: 4,
-            lines: 4,
-        };
-        let mut small_limit = limits();
-        small_limit.glyphs = 7;
-        assert!(matches!(
-            TextWorkspace::try_new_bounded(small_limit, capacity),
-            Err(WorkspaceError::GlyphLimit {
-                required: 8,
-                limit: 7,
-            })
-        ));
-
-        let mut small_budget = limits();
-        small_budget.memory_bytes = 1;
-        let mut workspace = TextWorkspace::new(small_budget);
-        assert!(matches!(
-            workspace.reserve_bounded(capacity),
-            Err(WorkspaceError::MemoryLimit { .. })
-        ));
-        assert_eq!(workspace.resident_bytes(), 0);
-    }
-
-    #[test]
-    fn bounded_reservation_cannot_claim_less_than_retained_storage() {
-        let source = Source;
-        let typeface = SimpleTypeface::new(&source);
-        let typefaces: [&dyn Typeface; 1] = [&typeface];
-        let mut workspace = TextWorkspace::new(limits());
-        let mut output = OutputStorage::new();
-        let flow = TextFlow::new("ab", 3).with_line_height(10);
-        output
-            .with_layout(&flow, &typefaces, &mut workspace, |_| {})
-            .unwrap();
-        let resident = workspace.resident_bytes();
-        assert_eq!(
-            workspace.reserve_bounded(WorkspaceCapacity::default()),
-            Err(WorkspaceError::RunLimit {
-                required: 1,
-                limit: 0,
-            })
-        );
-        assert_eq!(workspace.resident_bytes(), resident);
-        output
-            .with_layout(&flow, &typefaces, &mut workspace, |_| {})
-            .unwrap();
-    }
-
-    #[test]
-    fn empty_paragraph_needs_no_workspace_or_output_storage() {
-        let mut workspace = TextWorkspace::new(LayoutLimits {
-            text_bytes: 0,
-            runs: 0,
-            glyphs: 0,
-            scratch_glyphs: 0,
-            lines: 0,
-            memory_bytes: 0,
-        });
-        let source = Source;
-        let typeface = SimpleTypeface::new(&source);
-        let typefaces: [&dyn Typeface; 1] = [&typeface];
-        let mut glyphs = [];
-        let mut runs = [];
-        let mut lines = [];
-        let mut carets = [];
-        let mut output = LayoutOutput::new(&mut glyphs, &mut runs, &mut lines, &mut carets);
-
-        let layout = TextFlow::new("", 0)
-            .layout_into(&typefaces, &mut workspace, &mut output)
-            .unwrap();
-
-        assert!(layout.glyphs().is_empty());
-        assert!(layout.runs().is_empty());
-        assert!(layout.lines().is_empty());
-        assert!(layout.carets().is_empty());
-        assert_eq!(workspace.resident_bytes(), 0);
-    }
-
-    #[test]
-    fn reports_caller_output_capacity_without_owning_a_second_copy() {
-        let mut workspace = TextWorkspace::new(limits());
-        let source = Source;
-        let typeface = SimpleTypeface::new(&source);
-        let typefaces: [&dyn Typeface; 1] = [&typeface];
-        let flow = TextFlow::new("ab", 3).with_line_height(10);
-        let mut glyphs = [PositionedGlyph::default(); 1];
-        let mut runs = [VisualRun::empty(); 2];
-        let mut lines = [LayoutLine::empty(); 1];
-        let mut carets = [CaretStop::default(); 3];
-        let mut output = LayoutOutput::new(&mut glyphs, &mut runs, &mut lines, &mut carets);
-
-        let error = match flow.layout_into(&typefaces, &mut workspace, &mut output) {
-            Ok(_) => panic!("layout unexpectedly succeeded"),
-            Err(error) => error,
-        };
-        assert_eq!(
-            error,
-            WorkspaceError::Layout(LayoutError::InsufficientPositionedCapacity { minimum: 2 })
-        );
-    }
-
-    #[test]
-    fn breaking_and_alignment_widths_are_independent() {
-        let mut workspace = TextWorkspace::new(limits());
-        let source = Source;
-        let typeface = SimpleTypeface::new(&source);
-        let typefaces: [&dyn Typeface; 1] = [&typeface];
-        let flow = TextFlow::new("ab cd", 3)
-            .with_width(10)
-            .with_line_height(10)
-            .with_alignment(crate::layout::Alignment::Center);
-        let mut output = OutputStorage::new();
-
-        output
-            .with_layout(&flow, &typefaces, &mut workspace, |layout| {
-                assert_eq!(layout.lines().len(), 2);
-                assert_eq!(layout.lines()[0].origin().x, 3);
-                assert_eq!(layout.lines()[1].origin().x, 4);
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn unbounded_layout_does_not_align_or_ellipsize() {
-        let mut workspace = TextWorkspace::new(limits());
-        let source = Source;
-        let typeface = SimpleTypeface::new(&source);
-        let typefaces: [&dyn Typeface; 1] = [&typeface];
-        let flow = TextFlow::new("ab", 1)
-            .without_width()
-            .with_line_height(10)
-            .with_wrap(crate::layout::WrapMode::NoWrap)
-            .with_alignment(crate::layout::Alignment::Center)
-            .with_overflow(crate::layout::Overflow::Ellipsis);
-        let mut output = OutputStorage::new();
-
-        output
-            .with_layout(&flow, &typefaces, &mut workspace, |layout| {
-                assert_eq!(layout.lines()[0].origin().x, 0);
-                assert_eq!(layout.glyphs().len(), 2);
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn memory_limit_rejects_growth_before_allocation() {
-        let mut limits = limits();
-        limits.memory_bytes = 0;
-        let mut workspace = TextWorkspace::new(limits);
-        let source = Source;
-        let typeface = SimpleTypeface::new(&source);
-        let typefaces: [&dyn Typeface; 1] = [&typeface];
-        let flow = TextFlow::new("a", 3).with_line_height(10);
-        let mut output = OutputStorage::new();
-
-        assert!(matches!(
-            output.error(&flow, &typefaces, &mut workspace),
-            WorkspaceError::MemoryLimit {
-                required: _,
-                limit: 0
-            }
-        ));
-        assert_eq!(workspace.resident_bytes(), 0);
-    }
-
-    #[test]
-    fn retained_storage_sets_the_minimum_memory_limit() {
-        let mut workspace = TextWorkspace::new(limits());
-        let source = Source;
-        let typeface = SimpleTypeface::new(&source);
-        let typefaces: [&dyn Typeface; 1] = [&typeface];
-        let flow = TextFlow::new("ab", 3).with_line_height(10);
-        let mut output = OutputStorage::new();
-        output
-            .with_layout(&flow, &typefaces, &mut workspace, |_| {})
-            .unwrap();
-        let resident = workspace.resident_bytes();
-
-        workspace.set_memory_limit(resident).unwrap();
-        assert_eq!(workspace.limits().memory_bytes, resident);
-        assert_eq!(
-            workspace.set_memory_limit(resident - 1),
-            Err(WorkspaceError::MemoryLimit {
-                required: resident,
-                limit: resident - 1,
-            })
-        );
-        assert_eq!(workspace.limits().memory_bytes, resident);
-    }
-
-    #[test]
-    fn rejects_text_before_using_workspace_capacity() {
-        let mut workspace = TextWorkspace::new(LayoutLimits {
-            text_bytes: 2,
-            ..limits()
-        });
-        let source = Source;
-        let typeface = SimpleTypeface::new(&source);
-        let typefaces: [&dyn Typeface; 1] = [&typeface];
-        let flow = TextFlow::new("abc", 3).with_line_height(10);
-
-        let mut output = OutputStorage::new();
-        assert_eq!(
-            output.error(&flow, &typefaces, &mut workspace),
-            WorkspaceError::TextLimit {
-                required: 3,
-                limit: 2,
-            }
-        );
-    }
-
-    #[test]
-    fn rejects_dimensions_outside_layout_coordinates() {
-        let mut workspace = TextWorkspace::new(limits());
-        let source = Source;
-        let typeface = SimpleTypeface::new(&source);
-        let typefaces: [&dyn Typeface; 1] = [&typeface];
-        let flow = TextFlow::new("a", usize::MAX).with_line_height(10);
-
-        let mut output = OutputStorage::new();
-        assert_eq!(
-            output.error(&flow, &typefaces, &mut workspace),
-            WorkspaceError::DimensionOverflow
-        );
-    }
-
-    #[test]
-    fn ellipsis_is_shaped_and_excluded_from_caret_navigation() {
-        let mut workspace = TextWorkspace::new(limits());
-        let source = Source;
-        let typeface = SimpleTypeface::new(&source);
-        let typefaces: [&dyn Typeface; 1] = [&typeface];
-        let flow = TextFlow::new("ab cd", 3)
-            .with_line_height(10)
-            .with_max_lines(1)
-            .with_overflow(crate::layout::Overflow::Ellipsis);
-        let mut output = OutputStorage::new();
-        output
-            .with_layout(&flow, &typefaces, &mut workspace, |layout| {
-                assert_eq!(layout.lines().len(), 1);
-                assert_eq!(
-                    layout.lines()[0].text(),
-                    crate::shaping::TextRange::new(0, 2)
-                );
-                assert_eq!(layout.glyphs().len(), 3);
-                assert_eq!(
-                    layout.glyphs()[2].glyph_id(),
-                    GlyphId::new('\u{2026}' as u16)
-                );
-                assert!(layout.runs()[1].is_synthetic());
-                assert_eq!(
-                    layout.runs()[1].text(),
-                    crate::shaping::TextRange::new(2, 2)
-                );
-                assert_eq!(layout.carets().len(), 3);
-                assert_eq!(layout.carets().last().unwrap().text_offset, 2);
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn no_wrap_ellipsis_replaces_horizontal_overflow() {
-        let mut workspace = TextWorkspace::new(LayoutLimits {
-            scratch_glyphs: 5,
-            ..limits()
-        });
-        let source = Source;
-        let typeface = SimpleTypeface::new(&source);
-        let typefaces: [&dyn Typeface; 1] = [&typeface];
-        let flow = TextFlow::new("abcde", 3)
-            .with_line_height(10)
-            .with_wrap(crate::layout::WrapMode::NoWrap)
-            .with_overflow(crate::layout::Overflow::Ellipsis);
-        let mut output = OutputStorage::new();
-        output
-            .with_layout(&flow, &typefaces, &mut workspace, |layout| {
-                assert_eq!(layout.lines().len(), 1);
-                assert_eq!(
-                    layout.lines()[0].text(),
-                    crate::shaping::TextRange::new(0, 2)
-                );
-                assert_eq!(layout.lines()[0].advance(), 3);
-                assert_eq!(layout.glyphs().len(), 3);
-                assert_eq!(
-                    layout.glyphs()[2].glyph_id(),
-                    GlyphId::new('\u{2026}' as u16)
-                );
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn rtl_ellipsis_occupies_the_visual_start() {
-        let mut workspace = TextWorkspace::new(limits());
-        let source = Source;
-        let typeface = SimpleTypeface::new(&source);
-        let typefaces: [&dyn Typeface; 1] = [&typeface];
-        let flow = TextFlow::new("ab cd", 3)
-            .with_line_height(10)
-            .with_direction(crate::bidi::BaseDirection::RightToLeft)
-            .with_max_lines(1)
-            .with_overflow(crate::layout::Overflow::Ellipsis);
-        let mut output = OutputStorage::new();
-        output
-            .with_layout(&flow, &typefaces, &mut workspace, |layout| {
-                assert!(layout.runs()[0].is_synthetic());
-                assert_eq!(
-                    layout.glyphs()[0].glyph_id(),
-                    GlyphId::new('\u{2026}' as u16)
-                );
-                assert_eq!(layout.glyphs()[0].origin.x, 0);
-                assert_eq!(layout.glyphs()[1].origin.x, 1);
-            })
-            .unwrap();
-    }
-}
+#[path = "../tests/unit/workspace.rs"]
+mod tests;

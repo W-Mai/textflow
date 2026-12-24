@@ -1,4 +1,5 @@
 use crate::bidi::Direction;
+use crate::shaping_math::{checked_add_i32, flags_get_unsafe, flags_set_unsafe};
 use crate::unicode::{graphemes, line_breaks, LineBreak, LineBreaks, Script};
 use core::ops::Range;
 
@@ -163,11 +164,23 @@ pub enum ShapeError {
     InvalidTextRange,
     InvalidGlyphRange,
     TextTooLong,
-    InsufficientCapacity { required: usize },
-    UnsupportedScript { script: Script },
-    UnsupportedFeature { tag: [u8; 4] },
-    UnsupportedCluster { offset: usize },
-    MissingGlyph { offset: usize },
+    InsufficientCapacity {
+        required: usize,
+    },
+    UnsupportedScript {
+        script: Script,
+    },
+    UnsupportedFeature {
+        tag: [u8; 4],
+    },
+    UnsupportedCluster {
+        offset: usize,
+    },
+    MissingGlyph {
+        offset: usize,
+    },
+    /// Adding kerning or advancing coordinates overflowed signed 32-bit layout units.
+    CoordinateOverflow,
     ShapingUnavailable,
     Source(FontAccessError),
 }
@@ -196,8 +209,6 @@ pub struct ShapedGlyph {
 }
 
 impl ShapedGlyph {
-    const UNSAFE_TO_BREAK: u16 = 1;
-
     pub const fn new(glyph_id: GlyphId, cluster: TextRange) -> Self {
         Self {
             glyph_id,
@@ -213,15 +224,11 @@ impl ShapedGlyph {
     }
 
     pub const fn unsafe_to_break(self) -> bool {
-        self.flags & Self::UNSAFE_TO_BREAK != 0
+        flags_get_unsafe(self.flags)
     }
 
     pub fn set_unsafe_to_break(&mut self, unsafe_to_break: bool) {
-        if unsafe_to_break {
-            self.flags |= Self::UNSAFE_TO_BREAK;
-        } else {
-            self.flags &= !Self::UNSAFE_TO_BREAK;
-        }
+        self.flags = flags_set_unsafe(self.flags, unsafe_to_break);
     }
 }
 
@@ -447,57 +454,119 @@ impl PositionedRun<'_> {
         &self,
         output: &'output mut [CaretStop],
     ) -> Result<&'output [CaretStop], PositionError> {
-        let mut required = 0;
-        let mut previous = None;
-        for glyph in self.glyphs {
-            let text_offset = match self.direction {
-                Direction::LeftToRight => glyph.cluster.start,
-                Direction::RightToLeft => glyph.cluster.end,
-            };
+        let rtl = self.direction == Direction::RightToLeft;
+        // Exact upper bound: at most one caret per glyph plus one trailing caret (`len + 1`).
+        // When `output.len() > self.glyphs.len()`, capacity is guaranteed and we write in one pass.
+        if output.len() <= self.glyphs.len() {
+            let required = count_carets(self.glyphs, self.text, rtl);
+            if output.len() < required {
+                return Err(PositionError::InsufficientCapacity { required });
+            }
+        }
+        let count = write_carets(
+            self.glyphs,
+            self.text,
+            self.end,
+            self.bidi_level,
+            rtl,
+            output,
+        );
+        Ok(&output[..count])
+    }
+}
+
+fn count_carets(glyphs: &[PositionedGlyph], text: TextRange, rtl: bool) -> usize {
+    let mut required = 0usize;
+    let mut previous: Option<u32> = None;
+    if rtl {
+        for glyph in glyphs {
+            let text_offset = glyph.cluster.end;
             if previous != Some(text_offset) {
                 required += 1;
                 previous = Some(text_offset);
             }
         }
-        let final_offset = match self.direction {
-            Direction::LeftToRight => self.text.end,
-            Direction::RightToLeft => self.text.start,
-        };
-        if previous != Some(final_offset) {
+        if previous != Some(text.start) {
             required += 1;
         }
-        if output.len() < required {
-            return Err(PositionError::InsufficientCapacity { required });
+    } else {
+        for glyph in glyphs {
+            let text_offset = glyph.cluster.start;
+            if previous != Some(text_offset) {
+                required += 1;
+                previous = Some(text_offset);
+            }
         }
-        let mut count = 0;
-        for glyph in self.glyphs {
-            let text_offset = match self.direction {
-                Direction::LeftToRight => glyph.cluster.start,
-                Direction::RightToLeft => glyph.cluster.end,
-            };
-            if count == 0 || output[count - 1].text_offset != text_offset {
-                output[count] = CaretStop {
-                    text_offset,
-                    position: glyph.origin,
-                    bidi_level: self.bidi_level,
-                };
+        if previous != Some(text.end) {
+            required += 1;
+        }
+    }
+    required
+}
+
+fn write_carets(
+    glyphs: &[PositionedGlyph],
+    text: TextRange,
+    end: FlowPoint,
+    bidi_level: u8,
+    rtl: bool,
+    output: &mut [CaretStop],
+) -> usize {
+    let mut count = 0usize;
+    let mut previous: Option<u32> = None;
+    let mut slots = output.iter_mut();
+    if rtl {
+        for glyph in glyphs {
+            let text_offset = glyph.cluster.end;
+            if previous != Some(text_offset) {
+                if let Some(slot) = slots.next() {
+                    *slot = CaretStop {
+                        text_offset,
+                        position: glyph.origin,
+                        bidi_level,
+                    };
+                }
+                previous = Some(text_offset);
                 count += 1;
             }
         }
-        let text_offset = match self.direction {
-            Direction::LeftToRight => self.text.end,
-            Direction::RightToLeft => self.text.start,
-        };
-        if count == 0 || output[count - 1].text_offset != text_offset {
-            output[count] = CaretStop {
-                text_offset,
-                position: self.end,
-                bidi_level: self.bidi_level,
-            };
+        if previous != Some(text.start) {
+            if let Some(slot) = slots.next() {
+                *slot = CaretStop {
+                    text_offset: text.start,
+                    position: end,
+                    bidi_level,
+                };
+            }
             count += 1;
         }
-        Ok(&output[..count])
+    } else {
+        for glyph in glyphs {
+            let text_offset = glyph.cluster.start;
+            if previous != Some(text_offset) {
+                if let Some(slot) = slots.next() {
+                    *slot = CaretStop {
+                        text_offset,
+                        position: glyph.origin,
+                        bidi_level,
+                    };
+                }
+                previous = Some(text_offset);
+                count += 1;
+            }
+        }
+        if previous != Some(text.end) {
+            if let Some(slot) = slots.next() {
+                *slot = CaretStop {
+                    text_offset: text.end,
+                    position: end,
+                    bidi_level,
+                };
+            }
+            count += 1;
+        }
     }
+    count
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -514,7 +583,22 @@ pub trait Typeface {
     fn id(&self) -> FontId;
     fn metrics(&self) -> Result<FontMetrics, FontAccessError>;
     fn covers(&self, grapheme: &str) -> Result<bool, FontAccessError>;
+    /// Returns `true` if shaping may depend on [`ShapeRequest::line_edges`] or apply
+    /// complex cross-cluster contextual substitutions/positioning.
+    ///
+    /// Returning `false` certifies that shaping output is independent of `line_edges`
+    /// and that paragraph layout may reuse pass-1 shaped glyphs directly when a run
+    /// is unbroken (or across line splits when `has_kerning()` is `false` or kerning
+    /// is disabled across the run by a covering `b"kern" = 0` feature with no
+    /// subsequent non-zero `b"kern"` feature).
     fn supports_complex_shaping(&self) -> bool {
+        true
+    }
+    /// Returns `false` when shaping output is context-independent across adjacent glyphs
+    /// (no kerning or cross-glyph advance adjustments).
+    ///
+    /// Only consulted when [`Self::supports_complex_shaping`] returns `false`.
+    fn has_kerning(&self) -> bool {
         true
     }
     fn shape_into(
@@ -534,6 +618,11 @@ pub trait GlyphSource {
         Ok(Some(GlyphId::new(0)))
     }
 
+    /// Returns `false` when [`Self::kerning`] is guaranteed to return `Ok(0)` for all glyph pairs.
+    fn has_kerning(&self) -> bool {
+        true
+    }
+
     fn kerning(&self, _left: GlyphId, _right: GlyphId) -> Result<i32, FontAccessError> {
         Ok(0)
     }
@@ -546,6 +635,122 @@ pub struct SimpleTypeface<'a, T: ?Sized> {
 impl<'a, T: ?Sized> SimpleTypeface<'a, T> {
     pub const fn new(source: &'a T) -> Self {
         Self { source }
+    }
+}
+
+impl<T: ?Sized> SimpleTypeface<'_, T>
+where
+    T: GlyphSource,
+{
+    fn shape_ascii_into(
+        &self,
+        bytes: &[u8],
+        base: usize,
+        kern: bool,
+        output: &mut [ShapedGlyph],
+    ) -> Result<usize, ShapeError> {
+        if output.len() < bytes.len() {
+            // In pure ASCII, `\r\n` is the only multi-byte extended grapheme cluster.
+            let crlf = bytes.windows(2).filter(|pair| pair == b"\r\n").count();
+            let required = bytes.len() - crlf;
+            if output.len() < required {
+                return Err(ShapeError::InsufficientCapacity { required });
+            }
+        }
+
+        let mut count = 0usize;
+        let mut previous: Option<(GlyphId, &mut ShapedGlyph)> = None;
+        for (offset, (&byte, slot)) in bytes.iter().zip(output.iter_mut()).enumerate() {
+            if byte == b'\r' && bytes.get(offset + 1) == Some(&b'\n') {
+                return Err(ShapeError::UnsupportedCluster {
+                    offset: base + offset,
+                });
+            }
+            let start = base + offset;
+            let glyph_id = match self.source.glyph_for(byte as char)? {
+                Some(glyph) => glyph,
+                None => self
+                    .source
+                    .notdef_glyph()?
+                    .ok_or(ShapeError::MissingGlyph { offset: start })?,
+            };
+            *slot = ShapedGlyph {
+                glyph_id,
+                flags: 0,
+                cluster: TextRange::new(start as u32, (start + 1) as u32),
+                advance: self.source.glyph_advance(glyph_id)?,
+                offset: FlowPoint::default(),
+            };
+            if kern {
+                if let Some((previous_glyph, previous_slot)) = previous {
+                    let kerning = self.source.kerning(previous_glyph, glyph_id)?;
+                    previous_slot.advance.x = checked_add_i32(previous_slot.advance.x, kerning)
+                        .ok_or(ShapeError::CoordinateOverflow)?;
+                }
+                previous = Some((glyph_id, slot));
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn shape_unicode_into(
+        &self,
+        text: &str,
+        base: usize,
+        kern: bool,
+        output: &mut [ShapedGlyph],
+    ) -> Result<usize, ShapeError> {
+        // 2-tier exact upper-bound capacity pre-check: `graphemes <= scalars <= bytes`.
+        // Preserves zero output mutation and zero `GlyphSource` calls on `InsufficientCapacity`,
+        // while keeping normal CJK and multi-byte calls strictly single-pass over `graphemes(text)`.
+        let guaranteed_fit = output.len() >= text.len()
+            || output.len() >= text.bytes().filter(|&b| (b & 0xC0) != 0x80).count();
+        if !guaranteed_fit {
+            let required = graphemes(text).count();
+            if output.len() < required {
+                return Err(ShapeError::InsufficientCapacity { required });
+            }
+        }
+
+        let mut count = 0usize;
+        let mut previous: Option<(GlyphId, &mut ShapedGlyph)> = None;
+        for (cluster, slot) in graphemes(text).zip(output.iter_mut()) {
+            let Some(character) = cluster.text.chars().next() else {
+                continue;
+            };
+            if character.len_utf8() != cluster.text.len() {
+                return Err(ShapeError::UnsupportedCluster {
+                    offset: base + cluster.range.start,
+                });
+            }
+            let start = base + cluster.range.start;
+            let end = base + cluster.range.end;
+            let glyph_id = match self.source.glyph_for(character)? {
+                Some(glyph) => glyph,
+                None => self
+                    .source
+                    .notdef_glyph()?
+                    .ok_or(ShapeError::MissingGlyph { offset: start })?,
+            };
+            *slot = ShapedGlyph {
+                glyph_id,
+                flags: 0,
+                cluster: TextRange::new(start as u32, end as u32),
+                advance: self.source.glyph_advance(glyph_id)?,
+                offset: FlowPoint::default(),
+            };
+            if kern {
+                if let Some((previous_glyph, previous_slot)) = previous {
+                    let kerning = self.source.kerning(previous_glyph, glyph_id)?;
+                    previous_slot.advance.x = checked_add_i32(previous_slot.advance.x, kerning)
+                        .ok_or(ShapeError::CoordinateOverflow)?;
+                }
+                previous = Some((glyph_id, slot));
+            }
+            count += 1;
+        }
+        Ok(count)
     }
 }
 
@@ -576,6 +781,10 @@ where
         false
     }
 
+    fn has_kerning(&self) -> bool {
+        self.source.has_kerning()
+    }
+
     fn shape_into(
         &self,
         request: &ShapeRequest<'_>,
@@ -587,53 +796,19 @@ where
                 script: request.script,
             });
         }
-        let kern = kerning_enabled(request.features)?;
+        let kern = kerning_enabled(request.features)? && self.source.has_kerning();
         let text = &request.text[request.range.clone()];
-        let required = graphemes(text).count();
-        if output.len() < required {
-            return Err(ShapeError::InsufficientCapacity { required });
-        }
+        let base = request.range.start;
 
-        let mut previous: Option<(usize, GlyphId)> = None;
-        for (logical_index, cluster) in graphemes(text).enumerate() {
-            let mut characters = cluster.text.chars();
-            let character = characters.next().unwrap();
-            if characters.next().is_some() {
-                return Err(ShapeError::UnsupportedCluster {
-                    offset: request.range.start + cluster.range.start,
-                });
-            }
-            let glyph_id = match self.source.glyph_for(character)? {
-                Some(glyph) => glyph,
-                None => self
-                    .source
-                    .notdef_glyph()?
-                    .ok_or(ShapeError::MissingGlyph {
-                        offset: request.range.start + cluster.range.start,
-                    })?,
-            };
-            let output_index = match request.direction {
-                Direction::LeftToRight => logical_index,
-                Direction::RightToLeft => required - logical_index - 1,
-            };
-            let start = request.range.start + cluster.range.start;
-            let end = request.range.start + cluster.range.end;
-            output[output_index] = ShapedGlyph {
-                glyph_id,
-                flags: 0,
-                cluster: TextRange::new(start as u32, end as u32),
-                advance: self.source.glyph_advance(glyph_id)?,
-                offset: FlowPoint::default(),
-            };
-            if kern {
-                if let Some((previous_index, previous_glyph)) = previous {
-                    output[previous_index].advance.x +=
-                        self.source.kerning(previous_glyph, glyph_id)?;
-                }
-                previous = Some((output_index, glyph_id));
-            }
+        let count = if text.is_ascii() {
+            self.shape_ascii_into(text.as_bytes(), base, kern, output)?
+        } else {
+            self.shape_unicode_into(text, base, kern, output)?
+        };
+        if request.direction == Direction::RightToLeft {
+            output[..count].reverse();
         }
-        Ok(required)
+        Ok(count)
     }
 }
 
@@ -664,210 +839,5 @@ fn kerning_enabled(features: &[FontFeature]) -> Result<bool, ShapeError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::prelude::v1::*;
-
-    #[test]
-    fn positioned_glyph_builder_preserves_static_placement() {
-        let glyph = PositionedGlyph::new(GlyphId::new(7), FlowPoint { x: 10, y: 20 })
-            .with_cluster(TextRange::new(2, 4))
-            .with_advance(FlowPoint { x: 8, y: 0 })
-            .with_offset(FlowPoint { x: 1, y: -2 })
-            .with_bidi_level(1);
-
-        assert_eq!(glyph.glyph_id(), GlyphId::new(7));
-        assert_eq!(glyph.cluster, TextRange::new(2, 4));
-        assert_eq!(glyph.origin, FlowPoint { x: 10, y: 20 });
-        assert_eq!(glyph.advance, FlowPoint { x: 8, y: 0 });
-        assert_eq!(glyph.offset, FlowPoint { x: 1, y: -2 });
-        assert_eq!(glyph.bidi_level, 1);
-    }
-
-    struct MockFont;
-
-    impl GlyphSource for MockFont {
-        fn id(&self) -> FontId {
-            FontId::new(4)
-        }
-
-        fn metrics(&self) -> Result<FontMetrics, FontAccessError> {
-            Ok(FontMetrics {
-                units_per_em: 1000,
-                ascender: 800,
-                descender: -200,
-                line_gap: 0,
-            })
-        }
-
-        fn glyph_for(&self, character: char) -> Result<Option<GlyphId>, FontAccessError> {
-            Ok(character
-                .is_ascii()
-                .then_some(GlyphId::new(character as u16)))
-        }
-
-        fn glyph_advance(&self, _glyph: GlyphId) -> Result<FlowPoint, FontAccessError> {
-            Ok(FlowPoint { x: 600, y: 0 })
-        }
-
-        fn kerning(&self, left: GlyphId, right: GlyphId) -> Result<i32, FontAccessError> {
-            Ok(
-                if left.value() == b'A' as u16 && right.value() == b'V' as u16 {
-                    -80
-                } else {
-                    0
-                },
-            )
-        }
-    }
-
-    #[test]
-    fn shapes_into_caller_storage_with_kerning() {
-        let face = SimpleTypeface::new(&MockFont);
-        assert!(!face.supports_complex_shaping());
-        let text = "AV";
-        let mut output = [ShapedGlyph::default(); 2];
-        let count = face
-            .shape_into(
-                &ShapeRequest::new(text, 0..text.len(), Direction::LeftToRight, Script::Latin),
-                &mut output,
-            )
-            .unwrap();
-
-        assert_eq!(count, 2);
-        assert_eq!(output[0].advance.x, 520);
-        assert_eq!(output[1].advance.x, 600);
-    }
-
-    #[test]
-    fn reverses_rtl_output_without_heap_storage() {
-        let face = SimpleTypeface::new(&MockFont);
-        let text = "abc";
-        let mut output = [ShapedGlyph::default(); 3];
-        face.shape_into(
-            &ShapeRequest::new(text, 0..text.len(), Direction::RightToLeft, Script::Hebrew),
-            &mut output,
-        )
-        .unwrap();
-
-        assert_eq!(output[0].glyph_id(), GlyphId::new(b'c' as u16));
-        assert_eq!(output[2].glyph_id(), GlyphId::new(b'a' as u16));
-    }
-
-    #[test]
-    fn reports_capacity_and_unsupported_clusters() {
-        let face = SimpleTypeface::new(&MockFont);
-        let mut output = [ShapedGlyph::default(); 1];
-        let text = "ab";
-        assert_eq!(
-            face.shape_into(
-                &ShapeRequest::new(text, 0..text.len(), Direction::LeftToRight, Script::Latin,),
-                &mut output,
-            ),
-            Err(ShapeError::InsufficientCapacity { required: 2 })
-        );
-        let combined = "a\u{301}";
-        assert_eq!(
-            face.shape_into(
-                &ShapeRequest::new(
-                    combined,
-                    0..combined.len(),
-                    Direction::LeftToRight,
-                    Script::Latin,
-                ),
-                &mut output,
-            ),
-            Err(ShapeError::UnsupportedCluster { offset: 0 })
-        );
-    }
-
-    #[test]
-    fn run_rejects_breaks_inside_or_before_unsafe_clusters() {
-        let mut glyphs = [
-            ShapedGlyph::new(GlyphId::new(1), TextRange::new(0, 3)),
-            ShapedGlyph::new(GlyphId::new(2), TextRange::new(3, 4)),
-        ];
-        glyphs[1].set_unsafe_to_break(true);
-        let run = ShapedRun::new(FontId::new(4), TextRange::new(0, 4), 0, &glyphs);
-
-        assert!(run.is_safe_break(0));
-        assert!(!run.is_safe_break(1));
-        assert!(!run.is_safe_break(3));
-        assert!(run.is_safe_break(4));
-        assert!(!run.is_safe_break(5));
-    }
-
-    #[test]
-    fn run_filters_unsafe_unicode_breaks() {
-        let text = "hello world";
-        let mut glyphs = [ShapedGlyph::default(); 11];
-        for (index, glyph) in glyphs.iter_mut().enumerate() {
-            *glyph = ShapedGlyph::new(
-                GlyphId::new(index as u16),
-                TextRange::new(index as u32, index as u32 + 1),
-            );
-        }
-        glyphs[6].set_unsafe_to_break(true);
-        let run = ShapedRun::new(
-            FontId::new(4),
-            TextRange::new(0, text.len() as u32),
-            0,
-            &glyphs,
-        );
-        let breaks = run.line_breaks(text).unwrap().collect::<Vec<_>>();
-
-        assert_eq!(breaks.len(), 1);
-        assert_eq!(breaks[0].offset, text.len());
-    }
-
-    #[test]
-    fn positions_glyphs_and_emits_visual_carets() {
-        let mut glyphs = [
-            ShapedGlyph::new(GlyphId::new(1), TextRange::new(0, 1)),
-            ShapedGlyph::new(GlyphId::new(2), TextRange::new(1, 2)),
-        ];
-        glyphs[0].advance.x = 3;
-        glyphs[1].advance.x = 4;
-        let run = ShapedRun::new(FontId::new(4), TextRange::new(0, 2), 0, &glyphs);
-        let mut positioned = [PositionedGlyph::default(); 2];
-        let positioned = run
-            .position_into(FlowPoint { x: 10, y: 20 }, &mut positioned)
-            .unwrap();
-
-        assert_eq!(positioned.glyphs()[0].origin, FlowPoint { x: 10, y: 20 });
-        assert_eq!(positioned.glyphs()[1].origin, FlowPoint { x: 13, y: 20 });
-        assert_eq!(positioned.end(), FlowPoint { x: 17, y: 20 });
-
-        let mut carets = [CaretStop::default(); 3];
-        let carets = positioned.carets_into(&mut carets).unwrap();
-        assert_eq!(carets[0].text_offset, 0);
-        assert_eq!(carets[1].text_offset, 1);
-        assert_eq!(carets[2].text_offset, 2);
-        assert_eq!(carets[2].position.x, 17);
-    }
-
-    #[test]
-    fn request_carries_explicit_line_edges() {
-        let request = ShapeRequest::new("a", 0..1, Direction::LeftToRight, Script::Latin)
-            .with_line_edges(LineEdges::BOTH);
-
-        assert!(request.line_edges.has_start());
-        assert!(request.line_edges.has_end());
-    }
-
-    #[test]
-    fn uses_notdef_for_an_uncovered_scalar() {
-        let face = SimpleTypeface::new(&MockFont);
-        let text = "世";
-        let mut output = [ShapedGlyph::default(); 1];
-        let count = face
-            .shape_into(
-                &ShapeRequest::new(text, 0..text.len(), Direction::LeftToRight, Script::Han),
-                &mut output,
-            )
-            .unwrap();
-
-        assert_eq!(count, 1);
-        assert_eq!(output[0].glyph_id(), GlyphId::new(0));
-    }
-}
+#[path = "../tests/unit/shaping.rs"]
+mod tests;

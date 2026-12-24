@@ -5,11 +5,14 @@
 //! capacity and geometry validation before caller-owned output is modified.
 
 use crate::layout::{LayoutLine, ParagraphLayout};
+use crate::placement_math::{
+    self, checked_range_u32, interpolate_i32, project_offset_i32, segment_metrics_i32,
+    validate_distance_bounds, validate_unit_i32, DistanceError,
+};
 use crate::shaping::{CaretStop, FlowPoint, PositionedGlyph};
 
 /// Fixed-point value representing a unit-length direction.
-pub const UNIT_SCALE: i32 = 1 << 8;
-const UNIT_TOLERANCE: i32 = 2;
+pub const UNIT_SCALE: i32 = placement_math::UNIT_SCALE;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BaselineError {
@@ -216,6 +219,8 @@ impl TextBaseline for PolylineBaseline<'_> {
             segment: 0,
             segment_start: 0,
             previous: None,
+            cached_length: 0,
+            cached_tangent: FlowPoint::default(),
         }
     }
 }
@@ -226,6 +231,8 @@ pub struct PolylineCursor<'a> {
     segment: usize,
     segment_start: i32,
     previous: Option<i32>,
+    cached_length: i32,
+    cached_tangent: FlowPoint,
 }
 
 impl BaselineCursor for PolylineCursor<'_> {
@@ -239,12 +246,19 @@ impl BaselineCursor for PolylineCursor<'_> {
         loop {
             let start = self.baseline.points[self.segment];
             let end = self.baseline.points[self.segment + 1];
-            if start == end {
-                self.segment = next_nonzero_segment(self.baseline.points, self.segment + 1)
-                    .ok_or(BaselineError::InvalidGeometry)?;
-                continue;
-            }
-            let (length, unit_tangent) = segment_metrics(start, end)?;
+            let (length, unit_tangent) = if self.cached_length > 0 {
+                (self.cached_length, self.cached_tangent)
+            } else {
+                if start == end {
+                    self.segment = next_nonzero_segment(self.baseline.points, self.segment + 1)
+                        .ok_or(BaselineError::InvalidGeometry)?;
+                    continue;
+                }
+                let (length, unit_tangent) = segment_metrics(start, end)?;
+                self.cached_length = length;
+                self.cached_tangent = unit_tangent;
+                (length, unit_tangent)
+            };
             let segment_end = self
                 .segment_start
                 .checked_add(length)
@@ -259,6 +273,7 @@ impl BaselineCursor for PolylineCursor<'_> {
                 };
                 self.segment = next;
                 self.segment_start = segment_end;
+                self.cached_length = 0;
                 continue;
             }
             let local = distance
@@ -640,11 +655,8 @@ fn checked_range(
     range: crate::shaping::TextRange,
     len: usize,
 ) -> Result<core::ops::Range<usize>, PlacementError> {
-    let start = range.start as usize;
-    let end = range.end as usize;
-    if start > end || end > len {
-        return Err(PlacementError::InvalidLayout);
-    }
+    let (start, end) =
+        checked_range_u32(range.start, range.end, len).ok_or(PlacementError::InvalidLayout)?;
     Ok(start..end)
 }
 
@@ -654,24 +666,9 @@ fn project_offset(
     inline: i32,
     normal: i32,
 ) -> Result<FlowPoint, PlacementError> {
-    let x = i128::from(origin.x)
-        .checked_add(
-            (i128::from(inline) * i128::from(tangent.x)
-                - i128::from(normal) * i128::from(tangent.y))
-                / i128::from(UNIT_SCALE),
-        )
+    let (x, y) = project_offset_i32(origin.x, origin.y, tangent.x, tangent.y, inline, normal)
         .ok_or(PlacementError::CoordinateOverflow)?;
-    let y = i128::from(origin.y)
-        .checked_add(
-            (i128::from(inline) * i128::from(tangent.y)
-                + i128::from(normal) * i128::from(tangent.x))
-                / i128::from(UNIT_SCALE),
-        )
-        .ok_or(PlacementError::CoordinateOverflow)?;
-    Ok(FlowPoint {
-        x: i32::try_from(x).map_err(|_| PlacementError::CoordinateOverflow)?,
-        y: i32::try_from(y).map_err(|_| PlacementError::CoordinateOverflow)?,
-    })
+    Ok(FlowPoint { x, y })
 }
 
 fn validate_distance(
@@ -679,62 +676,37 @@ fn validate_distance(
     distance: i32,
     length: i32,
 ) -> Result<(), BaselineError> {
-    if let Some(previous) = previous {
-        if distance < previous {
-            return Err(BaselineError::NonMonotonic {
-                previous,
-                requested: distance,
-            });
+    match validate_distance_bounds(previous, distance, length) {
+        Ok(()) => Ok(()),
+        Err(DistanceError::NonMonotonic {
+            previous,
+            requested,
+        }) => Err(BaselineError::NonMonotonic {
+            previous,
+            requested,
+        }),
+        Err(DistanceError::OutOfRange { distance, length }) => {
+            Err(BaselineError::OutOfRange { distance, length })
         }
     }
-    if distance < 0 || distance > length {
-        return Err(BaselineError::OutOfRange { distance, length });
-    }
-    Ok(())
 }
 
 fn validate_unit(direction: FlowPoint) -> Result<(), BaselineError> {
-    let magnitude = i64::from(direction.x) * i64::from(direction.x)
-        + i64::from(direction.y) * i64::from(direction.y);
-    let minimum = i64::from(UNIT_SCALE - UNIT_TOLERANCE).pow(2);
-    let maximum = i64::from(UNIT_SCALE + UNIT_TOLERANCE).pow(2);
-    if magnitude < minimum || magnitude > maximum {
+    if !validate_unit_i32(direction.x, direction.y) {
         return Err(BaselineError::InvalidDirection);
     }
     Ok(())
 }
 
 fn segment_metrics(start: FlowPoint, end: FlowPoint) -> Result<(i32, FlowPoint), BaselineError> {
-    let dx = i128::from(end.x) - i128::from(start.x);
-    let dy = i128::from(end.y) - i128::from(start.y);
-    let squared = (dx * dx + dy * dy) as u128;
-    if squared == 0 {
+    if start == end {
         return Err(BaselineError::InvalidGeometry);
     }
-    let maximum = i128::from(i32::MAX) * i128::from(i32::MAX);
-    if squared > maximum as u128 {
-        return Err(BaselineError::CoordinateOverflow);
-    }
-    let length = rounded_sqrt(squared);
-    let scaled_squared = squared * (UNIT_SCALE as u128) * (UNIT_SCALE as u128);
-    let scaled_length = rounded_sqrt_u128(scaled_squared);
-    let tangent = FlowPoint {
-        x: i32::try_from(
-            dx * i128::from(UNIT_SCALE) * i128::from(UNIT_SCALE)
-                / i128::try_from(scaled_length).map_err(|_| BaselineError::CoordinateOverflow)?,
-        )
-        .map_err(|_| BaselineError::CoordinateOverflow)?,
-        y: i32::try_from(
-            dy * i128::from(UNIT_SCALE) * i128::from(UNIT_SCALE)
-                / i128::try_from(scaled_length).map_err(|_| BaselineError::CoordinateOverflow)?,
-        )
-        .map_err(|_| BaselineError::CoordinateOverflow)?,
-    };
+    let (length, tx, ty) = segment_metrics_i32(start.x, start.y, end.x, end.y)
+        .ok_or(BaselineError::CoordinateOverflow)?;
+    let tangent = FlowPoint { x: tx, y: ty };
     validate_unit(tangent)?;
-    Ok((
-        i32::try_from(length).map_err(|_| BaselineError::CoordinateOverflow)?,
-        tangent,
-    ))
+    Ok((length, tangent))
 }
 
 fn interpolate(
@@ -743,317 +715,11 @@ fn interpolate(
     distance: i32,
     length: i32,
 ) -> Result<FlowPoint, BaselineError> {
-    if distance == length {
-        return Ok(end);
-    }
-    let x = i128::from(start.x)
-        + (i128::from(end.x) - i128::from(start.x)) * i128::from(distance) / i128::from(length);
-    let y = i128::from(start.y)
-        + (i128::from(end.y) - i128::from(start.y)) * i128::from(distance) / i128::from(length);
-    Ok(FlowPoint {
-        x: i32::try_from(x).map_err(|_| BaselineError::CoordinateOverflow)?,
-        y: i32::try_from(y).map_err(|_| BaselineError::CoordinateOverflow)?,
-    })
-}
-
-fn rounded_sqrt(value: u128) -> u128 {
-    rounded_sqrt_u128(value)
-}
-
-fn rounded_sqrt_u128(value: u128) -> u128 {
-    let floor = integer_sqrt(value);
-    let lower = value - floor * floor;
-    let next = floor + 1;
-    let upper = next * next - value;
-    if upper < lower {
-        next
-    } else {
-        floor
-    }
-}
-
-fn integer_sqrt(value: u128) -> u128 {
-    if value < 2 {
-        return value;
-    }
-    let mut low = 1u128;
-    let mut high = 1u128 << (128 - value.leading_zeros() as usize).div_ceil(2);
-    while low + 1 < high {
-        let middle = low + (high - low) / 2;
-        if middle <= value / middle {
-            low = middle;
-        } else {
-            high = middle;
-        }
-    }
-    low
+    let (x, y) = interpolate_i32(start.x, start.y, end.x, end.y, distance, length)
+        .ok_or(BaselineError::CoordinateOverflow)?;
+    Ok(FlowPoint { x, y })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::shaping::{
-        FontAccessError, FontId, FontMetrics, GlyphId, GlyphSource, SimpleTypeface,
-    };
-    use crate::{LayoutScratch, TextFlow};
-
-    struct Mono;
-
-    struct BorrowedLines {
-        lines: [LineBaseline; 2],
-    }
-
-    impl BaselineProvider for BorrowedLines {
-        type Cursor<'a> = LineCursor;
-
-        fn line_count(&self) -> usize {
-            self.lines.len()
-        }
-
-        fn cursor(&self, line: usize) -> Option<Self::Cursor<'_>> {
-            self.lines.get(line).map(TextBaseline::cursor)
-        }
-    }
-
-    impl GlyphSource for Mono {
-        fn id(&self) -> FontId {
-            FontId::new(1)
-        }
-
-        fn metrics(&self) -> Result<FontMetrics, FontAccessError> {
-            Ok(FontMetrics {
-                units_per_em: 256,
-                ascender: 192,
-                descender: -64,
-                line_gap: 0,
-            })
-        }
-
-        fn glyph_for(&self, character: char) -> Result<Option<GlyphId>, FontAccessError> {
-            Ok(Some(GlyphId::new(character as u16)))
-        }
-
-        fn glyph_advance(&self, _glyph: GlyphId) -> Result<FlowPoint, FontAccessError> {
-            Ok(FlowPoint { x: 256, y: 0 })
-        }
-    }
-
-    #[test]
-    fn line_cursor_is_forward_only_and_reaches_exact_endpoints() {
-        let baseline =
-            LineBaseline::new(FlowPoint { x: 10, y: 20 }, FlowPoint { x: 266, y: 276 }).unwrap();
-        let mut cursor = baseline.cursor();
-
-        assert_eq!(cursor.sample_forward(0).unwrap().position, baseline.start());
-        assert_eq!(
-            cursor.sample_forward(baseline.length()).unwrap().position,
-            baseline.end()
-        );
-        assert!(matches!(
-            cursor.sample_forward(0),
-            Err(BaselineError::NonMonotonic { .. })
-        ));
-    }
-
-    #[test]
-    fn polyline_skips_zero_segments_and_uses_outgoing_vertex_tangent() {
-        let points = [
-            FlowPoint { x: 0, y: 0 },
-            FlowPoint { x: 0, y: 0 },
-            FlowPoint { x: 256, y: 0 },
-            FlowPoint { x: 256, y: 256 },
-        ];
-        let baseline = PolylineBaseline::new(&points).unwrap();
-        let mut cursor = baseline.cursor();
-
-        let vertex = cursor.sample_forward(256).unwrap();
-        assert_eq!(vertex.position, FlowPoint { x: 256, y: 0 });
-        assert_eq!(vertex.unit_tangent, FlowPoint { x: 0, y: 256 });
-    }
-
-    #[test]
-    fn polyline_reaches_the_last_nonzero_endpoint_before_trailing_duplicates() {
-        let points = [
-            FlowPoint { x: 0, y: 0 },
-            FlowPoint { x: 256, y: 0 },
-            FlowPoint { x: 256, y: 0 },
-            FlowPoint { x: 256, y: 0 },
-        ];
-        let baseline = PolylineBaseline::new(&points).unwrap();
-        let mut cursor = baseline.cursor();
-
-        assert_eq!(
-            cursor.sample_forward(baseline.length()).unwrap().position,
-            FlowPoint { x: 256, y: 0 }
-        );
-    }
-
-    #[test]
-    fn extreme_coordinate_differences_return_errors_without_overflowing() {
-        assert_eq!(
-            LineBaseline::new(
-                FlowPoint {
-                    x: i32::MIN,
-                    y: i32::MIN,
-                },
-                FlowPoint {
-                    x: i32::MAX,
-                    y: i32::MAX,
-                },
-            ),
-            Err(BaselineError::CoordinateOverflow)
-        );
-    }
-
-    #[test]
-    fn sampled_arc_stays_borrowed_and_has_bounded_direction_error() {
-        let quarter_arc = [
-            FlowPoint { x: 256, y: 0 },
-            FlowPoint { x: 237, y: 98 },
-            FlowPoint { x: 181, y: 181 },
-            FlowPoint { x: 98, y: 237 },
-            FlowPoint { x: 0, y: 256 },
-        ];
-        let baseline = PolylineBaseline::new(&quarter_arc).unwrap();
-        let mut cursor = baseline.cursor();
-        let sample = cursor.sample_forward(baseline.length() / 2).unwrap();
-
-        assert_eq!(baseline.points().as_ptr(), quarter_arc.as_ptr());
-        validate_unit(sample.unit_tangent).unwrap();
-        assert!(sample.position.x > 128 && sample.position.y > 128);
-    }
-
-    #[test]
-    fn placement_preserves_linear_alignment_and_maps_offsets_to_the_frame() {
-        let face = SimpleTypeface::new(&Mono);
-        let mut scratch = LayoutScratch::<4, 8, 2, 8>::new();
-        let layout = TextFlow::new("ab", 1024)
-            .with_line_height(256)
-            .with_alignment(crate::Alignment::Center)
-            .layout_with_scratch(&[&face], &mut scratch)
-            .unwrap();
-        let baseline =
-            [LineBaseline::new(FlowPoint { x: 0, y: 0 }, FlowPoint { x: 1024, y: 0 }).unwrap()];
-        let mut glyphs = [GlyphFrame::default(); 2];
-        let mut carets = [CaretFrame::default(); 3];
-        let placed = layout
-            .place_on(&baseline)
-            .place_into(PlacementOutput::new(&mut glyphs).with_carets(&mut carets))
-            .unwrap();
-
-        assert_eq!(placed.glyph_frames()[0].local_origin.x, 256);
-        assert_eq!(placed.glyph_frames()[1].local_origin.x, 512);
-        assert_eq!(placed.caret_frames().unwrap()[0].local_origin.x, 256);
-        assert_eq!(placed.caret_frames().unwrap()[2].local_origin.x, 768);
-    }
-
-    #[test]
-    fn provider_places_each_line_without_a_baseline_slice() {
-        let face = SimpleTypeface::new(&Mono);
-        let widths = [256, 256];
-        let mut scratch = LayoutScratch::<4, 8, 2, 8>::new();
-        let layout = TextFlow::new("ab", 256)
-            .with_line_widths(&widths)
-            .with_line_height(256)
-            .with_wrap(crate::WrapMode::Grapheme)
-            .layout_with_scratch(&[&face], &mut scratch)
-            .unwrap();
-        let baselines = BorrowedLines {
-            lines: [
-                LineBaseline::new(FlowPoint { x: 10, y: 20 }, FlowPoint { x: 266, y: 20 }).unwrap(),
-                LineBaseline::new(FlowPoint { x: 30, y: 400 }, FlowPoint { x: 286, y: 400 })
-                    .unwrap(),
-            ],
-        };
-        let mut glyphs = [GlyphFrame::default(); 2];
-
-        let placed = layout
-            .place_with(&baselines)
-            .place_into(PlacementOutput::new(&mut glyphs))
-            .unwrap();
-
-        assert_eq!(
-            placed.glyph_frames()[0].local_origin,
-            FlowPoint { x: 10, y: 20 }
-        );
-        assert_eq!(
-            placed.glyph_frames()[1].local_origin,
-            FlowPoint { x: 30, y: 400 }
-        );
-    }
-
-    #[test]
-    fn caret_only_placement_does_not_require_a_glyph_buffer() {
-        let face = SimpleTypeface::new(&Mono);
-        let mut scratch = LayoutScratch::<4, 8, 2, 8>::new();
-        let layout = TextFlow::new("ab", 512)
-            .with_line_height(256)
-            .layout_with_scratch(&[&face], &mut scratch)
-            .unwrap();
-        let baseline =
-            [LineBaseline::new(FlowPoint { x: 10, y: 20 }, FlowPoint { x: 522, y: 20 }).unwrap()];
-        let mut carets = [CaretFrame::default(); 3];
-
-        let placed = layout
-            .place_on(&baseline)
-            .place_carets_into(&mut carets)
-            .unwrap();
-
-        assert_eq!(placed[0].local_origin, FlowPoint { x: 10, y: 20 });
-        assert_eq!(placed[2].local_origin, FlowPoint { x: 522, y: 20 });
-    }
-
-    #[test]
-    fn insufficient_output_is_failure_atomic() {
-        let face = SimpleTypeface::new(&Mono);
-        let mut scratch = LayoutScratch::<4, 8, 2, 8>::new();
-        let layout = TextFlow::new("ab", 512)
-            .with_line_height(256)
-            .layout_with_scratch(&[&face], &mut scratch)
-            .unwrap();
-        let baseline =
-            [LineBaseline::new(FlowPoint { x: 0, y: 0 }, FlowPoint { x: 512, y: 0 }).unwrap()];
-        let sentinel = GlyphFrame {
-            local_origin: FlowPoint { x: 77, y: 88 },
-            unit_tangent: FlowPoint { x: 99, y: 111 },
-        };
-        let mut glyphs = [sentinel; 1];
-
-        assert_eq!(
-            layout
-                .place_on(&baseline)
-                .place_into(PlacementOutput::new(&mut glyphs))
-                .unwrap_err(),
-            PlacementError::InsufficientGlyphCapacity { required: 2 }
-        );
-        assert_eq!(glyphs, [sentinel]);
-    }
-
-    #[test]
-    fn geometry_failure_is_atomic_before_any_frame_is_written() {
-        let face = SimpleTypeface::new(&Mono);
-        let mut scratch = LayoutScratch::<4, 8, 2, 8>::new();
-        let layout = TextFlow::new("ab", 512)
-            .with_line_height(256)
-            .layout_with_scratch(&[&face], &mut scratch)
-            .unwrap();
-        let short =
-            [LineBaseline::new(FlowPoint { x: 0, y: 0 }, FlowPoint { x: 128, y: 0 }).unwrap()];
-        let sentinel = GlyphFrame {
-            local_origin: FlowPoint { x: 77, y: 88 },
-            unit_tangent: FlowPoint { x: 99, y: 111 },
-        };
-        let mut glyphs = [sentinel; 2];
-
-        assert!(matches!(
-            layout
-                .place_on(&short)
-                .place_into(PlacementOutput::new(&mut glyphs)),
-            Err(PlacementError::Baseline {
-                error: BaselineError::OutOfRange { .. },
-                ..
-            })
-        ));
-        assert_eq!(glyphs, [sentinel; 2]);
-    }
-}
+#[path = "../tests/unit/placement.rs"]
+mod tests;

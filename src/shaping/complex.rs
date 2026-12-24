@@ -3,11 +3,12 @@ use super::{
     ShapeRequest, ShapedGlyph, SimpleTypeface, Typeface,
 };
 use crate::bidi::Direction;
+use crate::shaping_math::{
+    flags_finish, flags_get_mask, flags_set_mask, glyph_buffer_replace_plan, ReplacePlanError,
+    GLYPH_MASK_ALL,
+};
 use crate::unicode::Script;
 use core::ops::Range;
-
-const OUTPUT_FLAGS: u16 = ShapedGlyph::UNSAFE_TO_BREAK;
-const MASK_SHIFT: u32 = 1;
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -15,7 +16,7 @@ pub struct GlyphMask(u16);
 
 impl GlyphMask {
     pub const NONE: Self = Self(0);
-    pub const ALL: Self = Self(u16::MAX >> MASK_SHIFT);
+    pub const ALL: Self = Self(GLYPH_MASK_ALL);
 
     pub const fn new(bits: u16) -> Self {
         Self(bits & Self::ALL.0)
@@ -76,12 +77,12 @@ impl<'a> GlyphBuffer<'a> {
 
     pub fn mask(&self, index: usize) -> Option<GlyphMask> {
         self.get(index)
-            .map(|glyph| GlyphMask::new(glyph.flags >> MASK_SHIFT))
+            .map(|glyph| GlyphMask::new(flags_get_mask(glyph.flags)))
     }
 
     pub fn set_mask(&mut self, index: usize, mask: GlyphMask) -> Result<(), ShapeError> {
         let glyph = self.get_mut(index).ok_or(ShapeError::InvalidGlyphRange)?;
-        glyph.flags = (glyph.flags & OUTPUT_FLAGS) | (mask.bits() << MASK_SHIFT);
+        glyph.flags = flags_set_mask(glyph.flags, mask.bits());
         Ok(())
     }
 
@@ -105,20 +106,20 @@ impl<'a> GlyphBuffer<'a> {
         replacement_len: usize,
         mut replacement: impl FnMut(usize) -> ShapedGlyph,
     ) -> Result<(), ShapeError> {
-        if range.start > range.end || range.end > self.len {
-            return Err(ShapeError::InvalidGlyphRange);
-        }
+        let required = match glyph_buffer_replace_plan(
+            self.len,
+            self.storage.len(),
+            range.start,
+            range.end,
+            replacement_len,
+        ) {
+            Ok(required) => required,
+            Err(ReplacePlanError::InvalidRange) => return Err(ShapeError::InvalidGlyphRange),
+            Err(ReplacePlanError::InsufficientCapacity { required }) => {
+                return Err(ShapeError::InsufficientCapacity { required });
+            }
+        };
         let removed = range.end - range.start;
-        let required = self
-            .len
-            .checked_sub(removed)
-            .and_then(|len| len.checked_add(replacement_len))
-            .ok_or(ShapeError::InsufficientCapacity {
-                required: usize::MAX,
-            })?;
-        if required > self.storage.len() {
-            return Err(ShapeError::InsufficientCapacity { required });
-        }
         if replacement_len != removed {
             self.storage
                 .copy_within(range.end..self.len, range.start + replacement_len);
@@ -132,7 +133,7 @@ impl<'a> GlyphBuffer<'a> {
 
     fn finish(&mut self) -> usize {
         for glyph in &mut self.storage[..self.len] {
-            glyph.flags &= OUTPUT_FLAGS;
+            glyph.flags = flags_finish(glyph.flags);
         }
         self.len
     }
@@ -242,21 +243,27 @@ impl<'a> ScriptTypeface<'a> {
         output: &mut [ShapedGlyph],
     ) -> Result<usize, ShapeError> {
         let text = &request.text[request.range.clone()];
-        let required = text.chars().count();
-        if output.len() < required {
-            return Err(ShapeError::InsufficientCapacity { required });
+        if output.len() < text.len() {
+            let required = text.chars().count();
+            if output.len() < required {
+                return Err(ShapeError::InsufficientCapacity { required });
+            }
         }
+        let mut count = 0usize;
         for (slot, (offset, character)) in output.iter_mut().zip(text.char_indices()) {
             let start = request.range.start + offset;
             let end = start + character.len_utf8();
-            let glyph = self
-                .glyphs
-                .glyph_for(character)?
-                .or(self.glyphs.notdef_glyph()?)
-                .ok_or(ShapeError::MissingGlyph { offset: start })?;
+            let glyph = match self.glyphs.glyph_for(character)? {
+                Some(glyph) => glyph,
+                None => self
+                    .glyphs
+                    .notdef_glyph()?
+                    .ok_or(ShapeError::MissingGlyph { offset: start })?,
+            };
             *slot = ShapedGlyph::new(glyph, super::TextRange::new(start as u32, end as u32));
+            count += 1;
         }
-        Ok(required)
+        Ok(count)
     }
 }
 
@@ -307,162 +314,5 @@ impl Typeface for ScriptTypeface<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::shaping::{FlowPoint, TextRange};
-
-    struct Font;
-
-    impl GlyphSource for Font {
-        fn id(&self) -> FontId {
-            FontId::new(7)
-        }
-
-        fn metrics(&self) -> Result<FontMetrics, FontAccessError> {
-            Ok(FontMetrics::default())
-        }
-
-        fn glyph_for(&self, character: char) -> Result<Option<GlyphId>, FontAccessError> {
-            Ok(Some(GlyphId::new(character as u16)))
-        }
-
-        fn glyph_advance(&self, glyph: GlyphId) -> Result<FlowPoint, FontAccessError> {
-            Ok(FlowPoint {
-                x: i32::from(glyph.value()),
-                y: 0,
-            })
-        }
-    }
-
-    struct Data;
-
-    impl ShapingData for Data {
-        fn substitute(
-            &self,
-            request: LookupRequest<'_, '_>,
-            glyphs: &mut GlyphBuffer<'_>,
-        ) -> Result<LookupStatus, ShapeError> {
-            if request.feature() != *b"test" {
-                return Ok(LookupStatus::NotFound);
-            }
-            glyphs.set_glyph(0, GlyphId::new(9)).unwrap();
-            Ok(LookupStatus::Applied)
-        }
-
-        fn position(
-            &self,
-            request: LookupRequest<'_, '_>,
-            glyphs: &mut GlyphBuffer<'_>,
-        ) -> Result<LookupStatus, ShapeError> {
-            if request.feature() != *b"mark" {
-                return Ok(LookupStatus::NotFound);
-            }
-            glyphs.get_mut(1).unwrap().offset.y = -3;
-            Ok(LookupStatus::Applied)
-        }
-    }
-
-    struct Provider;
-
-    impl ScriptProvider for Provider {
-        fn script(&self) -> Script {
-            Script::Thai
-        }
-
-        fn substitute(
-            &self,
-            request: &ShapeRequest<'_>,
-            font: &dyn ShapingData,
-            glyphs: &mut GlyphBuffer<'_>,
-        ) -> Result<(), ShapeError> {
-            glyphs.set_mask(0, GlyphMask::new(1))?;
-            font.substitute(
-                LookupRequest::new(request, *b"test", GlyphMask::new(1)),
-                glyphs,
-            )?;
-            Ok(())
-        }
-
-        fn position(
-            &self,
-            request: &ShapeRequest<'_>,
-            font: &dyn ShapingData,
-            glyphs: &mut GlyphBuffer<'_>,
-        ) -> Result<(), ShapeError> {
-            font.position(
-                LookupRequest::new(request, *b"mark", GlyphMask::ALL),
-                glyphs,
-            )?;
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn glyph_buffer_replaces_in_place_and_reports_capacity() {
-        let mut storage = [ShapedGlyph::default(); 3];
-        storage[0] = ShapedGlyph::new(GlyphId::new(1), TextRange::new(0, 1));
-        storage[1] = ShapedGlyph::new(GlyphId::new(2), TextRange::new(1, 2));
-        let mut buffer = GlyphBuffer::new(&mut storage, 2).unwrap();
-        let replacements = [
-            ShapedGlyph::new(GlyphId::new(3), TextRange::new(0, 1)),
-            ShapedGlyph::new(GlyphId::new(4), TextRange::new(0, 1)),
-        ];
-        buffer.replace(0..1, &replacements).unwrap();
-        assert_eq!(buffer.len(), 3);
-        assert_eq!(buffer.get(2).unwrap().glyph_id(), GlyphId::new(2));
-
-        let before = *buffer.get(0).unwrap();
-        assert_eq!(
-            buffer.replace(0..1, &replacements),
-            Err(ShapeError::InsufficientCapacity { required: 4 })
-        );
-        assert_eq!(*buffer.get(0).unwrap(), before);
-    }
-
-    #[test]
-    fn glyph_buffer_builds_variable_replacements_in_caller_storage() {
-        let mut storage = [ShapedGlyph::default(); 4];
-        storage[0] = ShapedGlyph::new(GlyphId::new(1), TextRange::new(0, 1));
-        storage[1] = ShapedGlyph::new(GlyphId::new(2), TextRange::new(1, 2));
-        let mut buffer = GlyphBuffer::new(&mut storage, 2).unwrap();
-
-        buffer
-            .replace_with(0..1, 3, |index| {
-                ShapedGlyph::new(GlyphId::new(10 + index as u16), TextRange::new(0, 1))
-            })
-            .unwrap();
-
-        assert_eq!(buffer.len(), 4);
-        assert_eq!(buffer.get(0).unwrap().glyph_id(), GlyphId::new(10));
-        assert_eq!(buffer.get(1).unwrap().glyph_id(), GlyphId::new(11));
-        assert_eq!(buffer.get(2).unwrap().glyph_id(), GlyphId::new(12));
-        assert_eq!(buffer.get(3).unwrap().glyph_id(), GlyphId::new(2));
-    }
-
-    #[test]
-    fn all_lookup_mask_selects_unmarked_glyphs() {
-        let shape = ShapeRequest::new("a", 0..1, Direction::LeftToRight, Script::Latin);
-        let all = LookupRequest::new(&shape, *b"ccmp", GlyphMask::ALL);
-        let form = LookupRequest::new(&shape, *b"init", GlyphMask::new(1));
-
-        assert!(all.selects(GlyphMask::NONE));
-        assert!(form.selects(GlyphMask::new(1)));
-        assert!(!form.selects(GlyphMask::NONE));
-    }
-
-    #[test]
-    fn script_typeface_runs_provider_without_heap_storage() {
-        let providers: [&dyn ScriptProvider; 1] = [&Provider];
-        let face = ScriptTypeface::new(&Font, &Data).with_scripts(&providers);
-        let text = "กิ";
-        let request = ShapeRequest::new(text, 0..text.len(), Direction::LeftToRight, Script::Thai);
-        let mut output = [ShapedGlyph::default(); 2];
-
-        let count = face.shape_into(&request, &mut output).unwrap();
-
-        assert_eq!(count, 2);
-        assert_eq!(output[0].glyph_id(), GlyphId::new(9));
-        assert_eq!(output[0].advance.x, 9);
-        assert_eq!(output[1].offset.y, -3);
-    }
-}
+#[path = "../../tests/unit/shaping/complex.rs"]
+mod tests;

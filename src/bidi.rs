@@ -1,7 +1,7 @@
+use crate::bidi_math::{bidi_level_for, is_bidi_control_u32, is_rtl_level, utf8_bytes_ltr_safe};
+use crate::buffer::SliceWriter;
 use crate::unicode::Script;
 use core::ops::Range;
-
-use crate::buffer::SliceWriter;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BaseDirection {
@@ -19,10 +19,10 @@ pub enum Direction {
 
 impl Direction {
     pub const fn from_level(level: u8) -> Self {
-        if level & 1 == 0 {
-            Self::LeftToRight
-        } else {
+        if is_rtl_level(level) {
             Self::RightToLeft
+        } else {
+            Self::LeftToRight
         }
     }
 }
@@ -65,17 +65,57 @@ impl<'a> BidiText<'a> {
         output: &'a mut [BidiRun],
     ) -> Result<Self, BidiError> {
         validate_range(text, &range)?;
-        if let Some(offset) = text[range.clone()]
-            .char_indices()
-            .find_map(|(offset, character)| {
-                is_bidi_control(character).then_some(range.start + offset)
-            })
-        {
-            return Err(BidiError::UnsupportedControl { offset });
+        let slice = &text[range.clone()];
+        if slice.is_empty() {
+            let direction = match base_direction {
+                BaseDirection::RightToLeft => Direction::RightToLeft,
+                BaseDirection::Auto | BaseDirection::LeftToRight => Direction::LeftToRight,
+            };
+            return Ok(Self {
+                text: range,
+                direction,
+                runs: &[],
+            });
         }
-        let direction = resolve_base_direction(&text[range.clone()], base_direction);
+        if base_direction != BaseDirection::RightToLeft && utf8_bytes_ltr_safe(slice.as_bytes()) {
+            if output.is_empty() {
+                return Err(BidiError::InsufficientCapacity { required: 1 });
+            }
+            output[0] = BidiRun {
+                text: range.clone(),
+                level: 0,
+                direction: Direction::LeftToRight,
+            };
+            return Ok(Self {
+                text: range,
+                direction: Direction::LeftToRight,
+                runs: &output[..1],
+            });
+        }
+        let direction = match base_direction {
+            BaseDirection::LeftToRight => Direction::LeftToRight,
+            BaseDirection::RightToLeft => Direction::RightToLeft,
+            BaseDirection::Auto => match resolve_base_direction_auto(slice, range.start)? {
+                Some(direction) => direction,
+                None => {
+                    if output.is_empty() {
+                        return Err(BidiError::InsufficientCapacity { required: 1 });
+                    }
+                    output[0] = BidiRun {
+                        text: range.clone(),
+                        level: 0,
+                        direction: Direction::LeftToRight,
+                    };
+                    return Ok(Self {
+                        text: range,
+                        direction: Direction::LeftToRight,
+                        runs: &output[..1],
+                    });
+                }
+            },
+        };
         let mut writer = RunWriter::new(output, direction);
-        resolve_runs(text, range.clone(), direction, &mut writer);
+        resolve_runs(text, range.clone(), direction, &mut writer)?;
         let runs = writer.finish()?;
         Ok(Self {
             text: range,
@@ -113,7 +153,7 @@ impl<'a> BidiText<'a> {
             .unwrap_or(0);
         let min_odd = output[..self.runs.len()]
             .iter()
-            .filter(|run| run.level % 2 == 1)
+            .filter(|run| is_rtl_level(run.level))
             .map(|run| run.level)
             .min();
         if let Some(min_odd) = min_odd {
@@ -125,13 +165,21 @@ impl<'a> BidiText<'a> {
     }
 }
 
-fn resolve_runs(text: &str, range: Range<usize>, base: Direction, writer: &mut RunWriter<'_>) {
+fn resolve_runs(
+    text: &str,
+    range: Range<usize>,
+    base: Direction,
+    writer: &mut RunWriter<'_>,
+) -> Result<(), BidiError> {
     let mut segment_start = range.start;
     let mut active = base;
     let mut neutral_start = None;
 
     for (local_offset, character) in text[range.clone()].char_indices() {
         let offset = range.start + local_offset;
+        if is_bidi_control(character) {
+            return Err(BidiError::UnsupportedControl { offset });
+        }
         match strong_direction(character) {
             Some(next) => {
                 if let Some(neutral) = neutral_start.take() {
@@ -157,6 +205,7 @@ fn resolve_runs(text: &str, range: Range<usize>, base: Direction, writer: &mut R
     } else {
         writer.push(segment_start..range.end, active);
     }
+    Ok(())
 }
 
 struct RunWriter<'a> {
@@ -199,15 +248,21 @@ impl<'a> RunWriter<'a> {
     }
 }
 
-fn resolve_base_direction(text: &str, requested: BaseDirection) -> Direction {
-    match requested {
-        BaseDirection::LeftToRight => Direction::LeftToRight,
-        BaseDirection::RightToLeft => Direction::RightToLeft,
-        BaseDirection::Auto => text
-            .chars()
-            .find_map(strong_direction)
-            .unwrap_or(Direction::LeftToRight),
+fn resolve_base_direction_auto(
+    text: &str,
+    range_start: usize,
+) -> Result<Option<Direction>, BidiError> {
+    for (local_offset, character) in text.char_indices() {
+        if is_bidi_control(character) {
+            return Err(BidiError::UnsupportedControl {
+                offset: range_start + local_offset,
+            });
+        }
+        if let Some(direction) = strong_direction(character) {
+            return Ok(Some(direction));
+        }
     }
+    Ok(None)
 }
 
 fn strong_direction(character: char) -> Option<Direction> {
@@ -229,13 +284,12 @@ fn strong_direction(character: char) -> Option<Direction> {
     }
 }
 
+#[inline]
 fn level(base: Direction, direction: Direction) -> u8 {
-    match (base, direction) {
-        (Direction::LeftToRight, Direction::LeftToRight) => 0,
-        (Direction::LeftToRight, Direction::RightToLeft) => 1,
-        (Direction::RightToLeft, Direction::RightToLeft) => 1,
-        (Direction::RightToLeft, Direction::LeftToRight) => 2,
-    }
+    bidi_level_for(
+        base == Direction::RightToLeft,
+        direction == Direction::RightToLeft,
+    )
 }
 
 fn reverse_level_sequences(runs: &mut [BidiRun], level: u8) {
@@ -266,98 +320,11 @@ fn validate_range(text: &str, range: &Range<usize>) -> Result<(), BidiError> {
     }
 }
 
+#[inline]
 fn is_bidi_control(character: char) -> bool {
-    matches!(
-        character as u32,
-        0x061C | 0x200E..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069
-    )
+    is_bidi_control_u32(character as u32)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::prelude::v1::*;
-
-    fn slots<const N: usize>() -> [BidiRun; N] {
-        core::array::from_fn(|_| BidiRun::empty())
-    }
-
-    #[test]
-    fn resolves_common_mixed_runs_without_allocation() {
-        let text = "abc אבג 123";
-        let mut logical = slots::<8>();
-        let bidi =
-            BidiText::resolve(text, 0..text.len(), BaseDirection::Auto, &mut logical).unwrap();
-
-        assert_eq!(bidi.direction(), Direction::LeftToRight);
-        assert_eq!(bidi.logical_runs().len(), 3);
-        assert_eq!(&text[bidi.logical_runs()[0].text.clone()], "abc ");
-        assert_eq!(&text[bidi.logical_runs()[1].text.clone()], "אבג");
-        assert_eq!(&text[bidi.logical_runs()[2].text.clone()], " 123");
-    }
-
-    #[test]
-    fn reorders_rtl_runs_into_visual_order() {
-        let text = "אבג abc";
-        let mut logical = slots::<8>();
-        let bidi = BidiText::resolve(
-            text,
-            0..text.len(),
-            BaseDirection::RightToLeft,
-            &mut logical,
-        )
-        .unwrap();
-        let mut visual = slots::<8>();
-        let visual = bidi.visual_runs_into(&mut visual).unwrap();
-
-        assert_eq!(&text[visual[0].text.clone()], "abc");
-        assert_eq!(visual[0].level, 2);
-        assert_eq!(&text[visual[1].text.clone()], "אבג ");
-        assert_eq!(visual[1].level, 1);
-    }
-
-    #[test]
-    fn keeps_arabic_indic_numbers_ltr_inside_rtl_text() {
-        let text = "مرحبا ١٢٣ عالم";
-        let mut logical = slots::<8>();
-        let bidi =
-            BidiText::resolve(text, 0..text.len(), BaseDirection::Auto, &mut logical).unwrap();
-
-        assert_eq!(bidi.direction(), Direction::RightToLeft);
-        assert_eq!(bidi.logical_runs().len(), 3);
-        assert_eq!(bidi.logical_runs()[0].direction, Direction::RightToLeft);
-        assert_eq!(&text[bidi.logical_runs()[1].text.clone()], "١٢٣");
-        assert_eq!(bidi.logical_runs()[1].direction, Direction::LeftToRight);
-        assert_eq!(bidi.logical_runs()[2].direction, Direction::RightToLeft);
-
-        let mut visual = slots::<8>();
-        let visual = bidi.visual_runs_into(&mut visual).unwrap();
-        assert_eq!(&text[visual[0].text.clone()], " عالم");
-        assert_eq!(&text[visual[1].text.clone()], "١٢٣");
-        assert_eq!(&text[visual[2].text.clone()], "مرحبا ");
-    }
-
-    #[test]
-    fn reports_capacity_and_unsupported_controls() {
-        let mut one = slots::<1>();
-        let mixed = "abc אבג";
-        assert_eq!(
-            BidiText::resolve(mixed, 0..mixed.len(), BaseDirection::Auto, &mut one)
-                .err()
-                .unwrap(),
-            BidiError::InsufficientCapacity { required: 2 }
-        );
-        let controlled = "abc\u{202E}def";
-        assert_eq!(
-            BidiText::resolve(
-                controlled,
-                0..controlled.len(),
-                BaseDirection::Auto,
-                &mut one
-            )
-            .err()
-            .unwrap(),
-            BidiError::UnsupportedControl { offset: 3 }
-        );
-    }
-}
+#[path = "../tests/unit/bidi.rs"]
+mod tests;

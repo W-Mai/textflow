@@ -18,6 +18,7 @@
 //! ```
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
@@ -78,10 +79,7 @@ impl TabStops {
     pub const fn advance_from(self, pen: usize) -> Option<usize> {
         match self {
             Self::None => None,
-            Self::Uniform(step) => {
-                let s = step.get();
-                Some(s - (pen % s))
-            }
+            Self::Uniform(step) => Some(crate::unicode_math::tab_advance_usize(step.get(), pen)),
         }
     }
 }
@@ -100,9 +98,20 @@ use crate::unicode::LineBreakProvider;
 use crate::workspace::{LayoutOutput, TextWorkspace, WorkspaceError};
 
 #[cfg(feature = "bidi")]
+mod bidi_math;
+#[cfg(feature = "bidi")]
 mod buffer;
+#[cfg(feature = "shaping")]
+mod layout_math;
 mod line;
+#[cfg(feature = "shaping")]
+mod placement_math;
 mod properties;
+#[cfg(feature = "shaping")]
+mod shaping_math;
+mod unicode_math;
+#[cfg(all(feature = "alloc", feature = "shaping"))]
+mod workspace_math;
 
 #[cfg(feature = "bidi")]
 pub mod bidi;

@@ -1,13 +1,23 @@
-use core::iter::{FusedIterator, Peekable};
+use core::iter::FusedIterator;
 use core::ops::Range;
 
-#[cfg(not(any(feature = "unicode", test)))]
-use crate::properties::CellWidth;
 #[cfg(any(feature = "unicode", test))]
 pub use crate::properties::{
     display_width, display_width_with, AmbiguousWidth, CellWidth, WidthStability,
 };
-use crate::properties::{is_close_punctuation, is_open_punctuation, is_wide};
+use crate::properties::{is_close_punctuation, is_open_punctuation};
+use crate::unicode_math::{
+    grapheme_break, grapheme_class_u32, is_box_or_braille_scalar_u32,
+    is_close_punctuation_scalar_u32, is_devanagari_consonant_scalar_u32,
+    is_emoji_presentation_scalar_u32, is_open_punctuation_scalar_u32, is_wide_non_emoji_scalar_u32,
+    is_wide_single_scalar_u32, GraphemeClass,
+};
+#[cfg(feature = "unicode")]
+use crate::unicode_math::{
+    script_u32, SCRIPT_ARABIC, SCRIPT_COMMON, SCRIPT_CYRILLIC, SCRIPT_DEVANAGARI, SCRIPT_GREEK,
+    SCRIPT_HAN, SCRIPT_HANGUL, SCRIPT_HEBREW, SCRIPT_HIRAGANA, SCRIPT_INHERITED, SCRIPT_KATAKANA,
+    SCRIPT_LATIN, SCRIPT_THAI,
+};
 
 #[cfg(feature = "unicode")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -99,7 +109,52 @@ pub fn graphemes(text: &str) -> Graphemes<'_> {
 }
 
 /// Compute the end byte offset of the grapheme cluster beginning at `start` within `text[..limit]`.
+#[inline]
 fn next_cluster_end(text: &str, start: usize, limit: usize) -> usize {
+    if start >= limit {
+        return start;
+    }
+    let bytes = text.as_bytes();
+    let b0 = bytes[start];
+    // Printable ASCII (`0x20..=0x7E`, 1 byte), Latin-1 (`0xC2 A0..=BF` and `0xC3`, 2 bytes),
+    // CJK/Kana/punctuation (`0xE3..=0xE9`, 3 bytes), and fullwidth forms (`0xEF BC..=BF`, 3 bytes)
+    // are strictly `GraphemeClass::Other` or `ExtendedPictographic` and never Devanagari
+    // consonants. A break always follows unless the next scalar is `Extend | Zwj | SpacingMark`,
+    // none of which lie in ASCII (`< 0x80`), `0xC2..=0xC3`, `0xE3..=0xE9`, or `0xEF BC..=BF`.
+    let fast_len = if (0x20..=0x7E).contains(&b0) {
+        1
+    } else if b0 == 0xC3 || (b0 == 0xC2 && start + 1 < limit && bytes[start + 1] >= 0xA0) {
+        2
+    } else if (0xE3..=0xE9).contains(&b0)
+        || (b0 == 0xEF && start + 1 < limit && bytes[start + 1] >= 0xBC)
+    {
+        3
+    } else {
+        0
+    };
+    if fast_len != 0 {
+        let next_pos = start + fast_len;
+        if next_pos >= limit {
+            return limit;
+        }
+        let nb = bytes[next_pos];
+        if nb < 0x80
+            || matches!(nb, 0xC2..=0xC3 | 0xE3..=0xE9)
+            || (nb == 0xEF && next_pos + 1 < limit && bytes[next_pos + 1] >= 0xBC)
+        {
+            return next_pos;
+        }
+    }
+
+    next_cluster_end_slow(text, start, limit)
+}
+
+#[cold]
+#[inline(never)]
+fn next_cluster_end_slow(text: &str, start: usize, limit: usize) -> usize {
+    if start >= limit {
+        return start;
+    }
     let mut chars = text[start..limit].char_indices();
     let Some((_, first)) = chars.next() else {
         return start;
@@ -336,11 +391,9 @@ pub fn next_grapheme_boundary(text: &str, offset: usize) -> Option<usize> {
     Some(cursor)
 }
 
+#[inline]
 fn devanagari_consonant(character: char) -> bool {
-    matches!(
-        character as u32,
-        0x0915..=0x0939 | 0x0958..=0x095F | 0x0978..=0x097F
-    )
+    is_devanagari_consonant_scalar_u32(character as u32)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -364,15 +417,18 @@ pub trait LineBreakProvider {
 
 pub struct LineBreaks<'a> {
     text: &'a str,
-    clusters: Peekable<Graphemes<'a>>,
-    emitted_end: bool,
+    // `pos == usize::MAX` marks the terminal mandatory break as already emitted
+    // (valid `&str` lengths are always `<= isize::MAX < usize::MAX`).
+    pos: usize,
+    next_pos: usize,
 }
 
 pub fn line_breaks(text: &str) -> LineBreaks<'_> {
+    let next_pos = next_cluster_end(text, 0, text.len());
     LineBreaks {
         text,
-        clusters: graphemes(text).peekable(),
-        emitted_end: false,
+        pos: 0,
+        next_pos,
     }
 }
 
@@ -394,29 +450,74 @@ impl Iterator for LineBreaks<'_> {
     type Item = LineBreak;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(cluster) = self.clusters.next() {
-            let offset = cluster.range.end;
-            let next_cluster = self.clusters.peek();
-            let first = cluster.text.chars().next()?;
-            let separator = hard_break_len(cluster.text);
-            let kind = if separator != 0 && separator == cluster.text.len() {
-                Some(LineBreakKind::Mandatory)
-            } else if first == '\u{200B}' {
-                Some(LineBreakKind::Allowed)
-            } else if is_space(first) {
-                (!next_cluster.is_some_and(|n| n.text.chars().next().is_some_and(is_space)))
-                    .then_some(LineBreakKind::Allowed)
-            } else if matches!(first, '-' | '/' | '\u{2010}' | '\u{2013}')
-                || next_cluster
-                    .is_some_and(|next| allows_wide_cluster_break(cluster.text, next.text))
-            {
-                Some(LineBreakKind::Allowed)
+        let len = self.text.len();
+        let bytes = self.text.as_bytes();
+        while self.pos < len {
+            let start = self.pos;
+            let offset = self.next_pos;
+            self.pos = offset;
+            let peek_end = if offset < len {
+                next_cluster_end(self.text, offset, len)
             } else {
-                None
+                offset
             };
+            self.next_pos = peek_end;
+
+            let cluster = &self.text[start..offset];
+            let next_cluster = (offset < peek_end).then(|| &self.text[offset..peek_end]);
+
+            let kind = if offset - start == 1 {
+                let b = bytes[start];
+                match b {
+                    b'\r' | b'\n' => Some(LineBreakKind::Mandatory),
+                    b' ' | b'\t' => {
+                        let next_is_space = match next_cluster {
+                            None => false,
+                            Some(next) if next.len() == 1 => {
+                                matches!(next.as_bytes()[0], b' ' | b'\t')
+                            }
+                            Some(next) => next.chars().next().is_some_and(is_space),
+                        };
+                        (!next_is_space).then_some(LineBreakKind::Allowed)
+                    }
+                    b'-' | b'/' => Some(LineBreakKind::Allowed),
+                    _ => match next_cluster {
+                        Some(next)
+                            if next.len() > 1 && allows_wide_cluster_break(cluster, next) =>
+                        {
+                            Some(LineBreakKind::Allowed)
+                        }
+                        _ => None,
+                    },
+                }
+            } else {
+                let first = cluster.chars().next()?;
+                let separator = hard_break_len(cluster);
+                if separator != 0 && separator == cluster.len() {
+                    Some(LineBreakKind::Mandatory)
+                } else if first == '\u{200B}' {
+                    Some(LineBreakKind::Allowed)
+                } else if is_space(first) {
+                    let next_is_space = match next_cluster {
+                        None => false,
+                        Some(next) if next.len() == 1 => {
+                            matches!(next.as_bytes()[0], b' ' | b'\t')
+                        }
+                        Some(next) => next.chars().next().is_some_and(is_space),
+                    };
+                    (!next_is_space).then_some(LineBreakKind::Allowed)
+                } else if matches!(first, '-' | '/' | '\u{2010}' | '\u{2013}')
+                    || next_cluster.is_some_and(|next| allows_wide_cluster_break(cluster, next))
+                {
+                    Some(LineBreakKind::Allowed)
+                } else {
+                    None
+                }
+            };
+
             if let Some(kind) = kind {
-                if offset == self.text.len() {
-                    self.emitted_end = true;
+                if offset == len {
+                    self.pos = usize::MAX;
                     return Some(LineBreak {
                         offset,
                         kind: LineBreakKind::Mandatory,
@@ -425,12 +526,12 @@ impl Iterator for LineBreaks<'_> {
                 return Some(LineBreak { offset, kind });
             }
         }
-        if self.emitted_end {
+        if self.pos == usize::MAX {
             None
         } else {
-            self.emitted_end = true;
+            self.pos = usize::MAX;
             Some(LineBreak {
-                offset: self.text.len(),
+                offset: len,
                 kind: LineBreakKind::Mandatory,
             })
         }
@@ -492,183 +593,34 @@ impl Iterator for ScriptRuns<'_> {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum GraphemeClass {
-    Other,
-    Cr,
-    Lf,
-    Control,
-    Extend,
-    Zwj,
-    Regional,
-    Prepend,
-    SpacingMark,
-    L,
-    V,
-    T,
-    Lv,
-    Lvt,
-    ExtendedPictographic,
-}
-
-fn grapheme_break(previous: GraphemeClass, next: GraphemeClass, regional_count: usize) -> bool {
-    if previous == GraphemeClass::Cr && next == GraphemeClass::Lf {
-        return false;
-    }
-    if matches!(
-        previous,
-        GraphemeClass::Cr | GraphemeClass::Lf | GraphemeClass::Control
-    ) || matches!(
-        next,
-        GraphemeClass::Cr | GraphemeClass::Lf | GraphemeClass::Control
-    ) {
-        return true;
-    }
-    if matches!(
-        (previous, next),
-        (
-            GraphemeClass::L,
-            GraphemeClass::L | GraphemeClass::V | GraphemeClass::Lv | GraphemeClass::Lvt
-        ) | (
-            GraphemeClass::Lv | GraphemeClass::V,
-            GraphemeClass::V | GraphemeClass::T
-        ) | (GraphemeClass::Lvt | GraphemeClass::T, GraphemeClass::T)
-    ) {
-        return false;
-    }
-    if matches!(
-        next,
-        GraphemeClass::Extend | GraphemeClass::Zwj | GraphemeClass::SpacingMark
-    ) || previous == GraphemeClass::Prepend
-        || previous == GraphemeClass::Zwj && next == GraphemeClass::ExtendedPictographic
-    {
-        return false;
-    }
-    !(previous == GraphemeClass::Regional
-        && next == GraphemeClass::Regional
-        && regional_count % 2 == 1)
-}
-
 #[inline]
-pub(crate) fn is_extended_pictographic(character: char) -> bool {
-    let v = character as u32;
-    if is_extend_scalar(v) {
-        return false;
-    }
-    matches!(
-        v,
-        0x00A9
-            | 0x00AE
-            | 0x203C
-            | 0x2049
-            | 0x2122
-            | 0x2139
-            | 0x2194..=0x21AA
-            | 0x231A..=0x231B
-            | 0x2328
-            | 0x23CF
-            | 0x23E9..=0x23FA
-            | 0x24C2
-            | 0x25AA..=0x25FE
-            | 0x2600..=0x27BF
-            | 0x2934..=0x2935
-            | 0x2B05..=0x2B55
-            | 0x3030
-            | 0x303D
-            | 0x3297
-            | 0x3299
-            | 0x1F000..=0x1FAFF
-    )
-}
-
 fn grapheme_class(character: char) -> GraphemeClass {
-    let value = character as u32;
-    match value {
-        0x000D => GraphemeClass::Cr,
-        0x000A => GraphemeClass::Lf,
-        0x0000..=0x001F | 0x007F..=0x009F => GraphemeClass::Control,
-        0x200D => GraphemeClass::Zwj,
-        0x1F1E6..=0x1F1FF => GraphemeClass::Regional,
-        0x0600..=0x0605 | 0x06DD | 0x070F | 0x08E2 => GraphemeClass::Prepend,
-        0x0903 | 0x093B..=0x0940 | 0x0949..=0x094C | 0x0982..=0x0983 => GraphemeClass::SpacingMark,
-        0x1100..=0x115F | 0xA960..=0xA97C => GraphemeClass::L,
-        0x1160..=0x11A7 | 0xD7B0..=0xD7C6 => GraphemeClass::V,
-        0x11A8..=0x11FF | 0xD7CB..=0xD7FB => GraphemeClass::T,
-        0xAC00..=0xD7A3 if (value - 0xAC00) % 28 == 0 => GraphemeClass::Lv,
-        0xAC00..=0xD7A3 => GraphemeClass::Lvt,
-        // Check `is_extend_scalar` BEFORE `ExtendedPictographic` so Emoji Skin-Tone
-        // Modifiers (`0x1F3FB..=0x1F3FF`) are never shadowed by `0x1F000..=0x1FAFF`.
-        _ if is_extend_scalar(value) => GraphemeClass::Extend,
-        _ if is_extended_pictographic(character) => GraphemeClass::ExtendedPictographic,
-        _ => GraphemeClass::Other,
-    }
-}
-
-#[inline]
-pub(crate) fn is_extend_scalar(value: u32) -> bool {
-    matches!(
-        value,
-        0x0300..=0x036F
-            | 0x0483..=0x0489
-            | 0x0591..=0x05BD
-            | 0x05BF
-            | 0x05C1..=0x05C2
-            | 0x0610..=0x061A
-            | 0x064B..=0x065F
-            | 0x0670
-            | 0x06D6..=0x06ED
-            | 0x0E31
-            | 0x0E34..=0x0E3A
-            | 0x0E47..=0x0E4E
-            | 0x0900..=0x0902
-            | 0x093A
-            | 0x093C
-            | 0x0941..=0x0948
-            | 0x094D
-            | 0x0951..=0x0957
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
-            | 0x1F3FB..=0x1F3FF
-            | 0xE0020..=0xE007F
-            | 0xE0100..=0xE01EF
-    )
+    grapheme_class_u32(character as u32)
 }
 
 #[cfg(feature = "unicode")]
+#[inline]
 fn script(character: char) -> Script {
-    let value = character as u32;
-    match value {
-        _ if is_extend_scalar(value) => Script::Inherited,
-        0x0041..=0x005A | 0x0061..=0x007A | 0x00C0..=0x024F | 0x1E00..=0x1EFF => Script::Latin,
-        0x0370..=0x03FF | 0x1F00..=0x1FFF => Script::Greek,
-        0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => Script::Cyrillic,
-        0x0590..=0x05FF => Script::Hebrew,
-        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
-            Script::Arabic
-        }
-        0x0E00..=0x0E7F => Script::Thai,
-        0x0900..=0x097F | 0xA8E0..=0xA8FF => Script::Devanagari,
-        0x3040..=0x309F => Script::Hiragana,
-        0x30A0..=0x30FF | 0x31F0..=0x31FF => Script::Katakana,
-        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => Script::Hangul,
-        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF => Script::Han,
-        0x0000..=0x0040
-        | 0x005B..=0x0060
-        | 0x007B..=0x00BF
-        | 0x2000..=0x206F
-        | 0x20A0..=0x20CF
-        | 0x2100..=0x214F
-        | 0x2190..=0x2BFF
-        | 0x1F000..=0x1FAFF => Script::Common,
+    match script_u32(character as u32) {
+        SCRIPT_COMMON => Script::Common,
+        SCRIPT_INHERITED => Script::Inherited,
+        SCRIPT_LATIN => Script::Latin,
+        SCRIPT_GREEK => Script::Greek,
+        SCRIPT_CYRILLIC => Script::Cyrillic,
+        SCRIPT_HEBREW => Script::Hebrew,
+        SCRIPT_ARABIC => Script::Arabic,
+        SCRIPT_THAI => Script::Thai,
+        SCRIPT_DEVANAGARI => Script::Devanagari,
+        SCRIPT_HAN => Script::Han,
+        SCRIPT_HIRAGANA => Script::Hiragana,
+        SCRIPT_KATAKANA => Script::Katakana,
+        SCRIPT_HANGUL => Script::Hangul,
         _ => Script::Unknown,
     }
 }
 
 #[cfg(feature = "unicode")]
-fn strong_script(grapheme: &str) -> Option<Script> {
+pub(crate) fn strong_script(grapheme: &str) -> Option<Script> {
     grapheme
         .chars()
         .map(script)
@@ -682,11 +634,104 @@ fn is_space(character: char) -> bool {
     )
 }
 
+/// Direct equivalent of `CellWidth::of(cluster).cols() == 2` decoupled from `AmbiguousWidth`.
 fn cluster_is_wide(cluster: &str) -> bool {
-    cluster.chars().any(is_wide) || CellWidth::of(cluster).cols() == 2
+    if cluster.len() <= 1 {
+        return false;
+    }
+    let Some(first) = cluster.chars().next() else {
+        return false;
+    };
+    if first.len_utf8() == cluster.len() {
+        return is_wide_single_scalar_u32(first as u32);
+    }
+    let mut has_zwj = false;
+    let mut has_vs15 = false;
+    let mut has_vs16 = false;
+    let mut has_keycap = false;
+    let mut has_skin_tone = false;
+    let mut regional_count = 0u8;
+    let mut has_wide = false;
+    let mut has_emoji_pres = false;
+    let mut has_box_or_braille = false;
+
+    for ch in cluster.chars() {
+        let v = ch as u32;
+        match v {
+            0x200D => has_zwj = true,
+            0xFE0E => has_vs15 = true,
+            0xFE0F => has_vs16 = true,
+            0x20E3 => has_keycap = true,
+            0x1F3FB..=0x1F3FF => has_skin_tone = true,
+            0x1F1E6..=0x1F1FF => regional_count = regional_count.saturating_add(1),
+            _ => {}
+        }
+        if is_box_or_braille_scalar_u32(v) {
+            has_box_or_braille = true;
+        } else if is_emoji_presentation_scalar_u32(v) {
+            has_emoji_pres = true;
+        } else if is_wide_non_emoji_scalar_u32(v) {
+            has_wide = true;
+        }
+    }
+
+    if has_box_or_braille && !has_vs16 && !has_zwj {
+        return false;
+    }
+    if has_zwj || has_keycap || regional_count >= 2 || has_skin_tone || has_vs16 || has_wide {
+        return true;
+    }
+    if has_vs15 {
+        return false;
+    }
+    has_emoji_pres || regional_count == 1
+}
+
+/// True for a single 3-byte UTF-8 Han ideograph in `U+4000..=U+4DBF | U+4E00..=U+9FFF`
+/// (explicitly excluding Yijing Hexagrams `U+4DC0..=U+4DFF`, UTF-8 `0xE4 0xB7`).
+#[inline]
+fn is_single_han_utf8(bytes: &[u8]) -> bool {
+    bytes.len() == 3 && (0xE4..=0xE9).contains(&bytes[0]) && !(bytes[0] == 0xE4 && bytes[1] == 0xB7)
 }
 
 fn allows_wide_cluster_break(previous: &str, next: &str) -> bool {
+    let pb = previous.as_bytes();
+    let nb = next.as_bytes();
+    if pb.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if pb.len() == 1 && nb.len() == 1 {
+        return false;
+    }
+    let prev_han = is_single_han_utf8(pb);
+    let next_han = is_single_han_utf8(nb);
+    if prev_han && next_han {
+        return true;
+    }
+    if pb.len() == 1 {
+        if is_open_punctuation_scalar_u32(u32::from(pb[0])) {
+            return false;
+        }
+        if next_han {
+            return true;
+        }
+        let Some(next_ch) = next.chars().next() else {
+            return false;
+        };
+        return !is_close_punctuation(next_ch) && cluster_is_wide(next);
+    }
+    if nb.len() == 1 {
+        if is_close_punctuation_scalar_u32(u32::from(nb[0])) {
+            return false;
+        }
+        if prev_han {
+            return true;
+        }
+        let Some(prev_ch) = previous.chars().next() else {
+            return false;
+        };
+        return !is_open_punctuation(prev_ch) && cluster_is_wide(previous);
+    }
     let Some(prev_ch) = previous.chars().next() else {
         return false;
     };
@@ -695,294 +740,9 @@ fn allows_wide_cluster_break(previous: &str, next: &str) -> bool {
     };
     !is_open_punctuation(prev_ch)
         && !is_close_punctuation(next_ch)
-        && (cluster_is_wide(previous) || cluster_is_wide(next))
+        && (prev_han || next_han || cluster_is_wide(previous) || cluster_is_wide(next))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::prelude::v1::*;
-
-    #[test]
-    fn grapheme_ranges_preserve_common_clusters() {
-        let text = "a\u{301}👩‍🚀🇨🇳👍🏽👨‍👩‍👧‍👦❤️1️⃣";
-        let clusters = graphemes(text).collect::<Vec<_>>();
-
-        assert_eq!(clusters.len(), 7);
-        assert_eq!(clusters[0].as_ref(), "a\u{301}");
-        assert_eq!(clusters[1].as_ref(), "👩‍🚀");
-        assert_eq!(clusters[2].as_ref(), "🇨🇳");
-        assert_eq!(clusters[3].as_ref(), "👍🏽");
-        assert_eq!(clusters[4].as_ref(), "👨‍👩‍👧‍👦");
-        assert_eq!(clusters[5].as_ref(), "❤️");
-        assert_eq!(clusters[6].as_ref(), "1️⃣");
-    }
-
-    #[test]
-    fn graphemes_double_ended_matches_forward_across_complex_sequences() {
-        let samples = [
-            "",
-            "hello",
-            "你好，世界！",
-            "🇺🇸🇨🇳🇯🇵🇬🇧",
-            "a\u{301}👍🏽👨‍👩‍👧‍👦🇨🇳🇺🇸❤️1️⃣\r\nক্ষ",
-            "क्षत्रिय",
-            "\r\n\r\n",
-        ];
-        for text in samples {
-            let forward: Vec<_> = graphemes(text).collect();
-            let mut backward: Vec<_> = graphemes(text).rev().collect();
-            backward.reverse();
-            assert_eq!(forward, backward, "rev mismatch for {text:?}");
-
-            // Alternating front/back consumption.
-            let mut iter = graphemes(text);
-            let mut mixed_front = Vec::new();
-            let mut mixed_back = Vec::new();
-            let mut flip = true;
-            while let Some(item) = if flip { iter.next() } else { iter.next_back() } {
-                if flip {
-                    mixed_front.push(item);
-                } else {
-                    mixed_back.push(item);
-                }
-                flip = !flip;
-            }
-            mixed_back.reverse();
-            mixed_front.extend(mixed_back);
-            assert_eq!(forward, mixed_front, "alternating mismatch for {text:?}");
-        }
-    }
-
-    #[test]
-    fn boundary_clamping_and_stepping_match_graphemes() {
-        let text = "A中👍🏽👨‍👩‍👧‍👦🇨🇳🇺🇸\r\n1️⃣";
-        let expected: Vec<usize> = core::iter::once(0)
-            .chain(graphemes(text).map(|g| g.range.end))
-            .collect();
-
-        for pos in 0..=text.len() {
-            assert_eq!(
-                is_grapheme_boundary(text, pos),
-                expected.contains(&pos),
-                "is_grapheme_boundary({pos})"
-            );
-            let floored = floor_grapheme_boundary(text, pos);
-            let expected_floor = *expected.iter().rfind(|&&b| b <= pos).unwrap();
-            assert_eq!(floored, expected_floor, "floor({pos})");
-
-            let ceiled = ceil_grapheme_boundary(text, pos);
-            let expected_ceil = *expected.iter().find(|&&b| b >= pos).unwrap();
-            assert_eq!(ceiled, expected_ceil, "ceil({pos})");
-        }
-
-        // Forward stepping with Option terminates cleanly without infinite loop.
-        let mut stepped = vec![0];
-        let mut pos = 0;
-        while let Some(next) = next_grapheme_boundary(text, pos) {
-            stepped.push(next);
-            pos = next;
-        }
-        assert_eq!(stepped, expected);
-
-        // Backward stepping with Option terminates cleanly.
-        let mut rev_stepped = vec![text.len()];
-        let mut pos = text.len();
-        while let Some(prev) = prev_grapheme_boundary(text, pos) {
-            rev_stepped.push(prev);
-            pos = prev;
-        }
-        rev_stepped.reverse();
-        assert_eq!(rev_stepped, expected);
-    }
-
-    #[test]
-    fn boundary_functions_handle_multibyte_leading_clusters_and_out_of_bounds() {
-        for text in ["", "你好", "👍🏽", "🇨🇳🇺🇸", "👨‍👩‍👧‍👦a", "e\u{0301}"]
-        {
-            let expected: Vec<usize> = core::iter::once(0)
-                .chain(graphemes(text).map(|g| g.range.end))
-                .collect();
-            for pos in 0..=text.len() + 2 {
-                let is_b = is_grapheme_boundary(text, pos);
-                assert_eq!(
-                    is_b,
-                    pos <= text.len() && expected.contains(&pos),
-                    "is_grapheme_boundary({text:?}, {pos})"
-                );
-                let floored = floor_grapheme_boundary(text, pos);
-                let expected_floor = *expected.iter().rfind(|&&b| b <= pos).unwrap();
-                assert_eq!(floored, expected_floor, "floor({text:?}, {pos})");
-
-                let ceiled = ceil_grapheme_boundary(text, pos);
-                let expected_ceil = expected
-                    .iter()
-                    .copied()
-                    .find(|&b| b >= pos)
-                    .unwrap_or(text.len());
-                assert_eq!(ceiled, expected_ceil, "ceil({text:?}, {pos})");
-
-                let prev = prev_grapheme_boundary(text, pos);
-                let expected_prev = if pos == 0 || text.is_empty() {
-                    None
-                } else {
-                    expected.iter().copied().rfind(|&b| b < pos)
-                };
-                assert_eq!(prev, expected_prev, "prev({text:?}, {pos})");
-
-                let next = next_grapheme_boundary(text, pos);
-                let expected_next = expected.iter().copied().find(|&b| b > pos);
-                assert_eq!(next, expected_next, "next({text:?}, {pos})");
-            }
-        }
-    }
-
-    #[test]
-    fn cell_width_handles_cjk_fullwidth_emoji_ambiguous_and_box_drawing() {
-        assert_eq!(CellWidth::of("a"), CellWidth::NARROW);
-        assert_eq!(CellWidth::of("中"), CellWidth::WIDE);
-        assert_eq!(CellWidth::of("，"), CellWidth::WIDE);
-        assert_eq!(CellWidth::of("！"), CellWidth::WIDE);
-        assert_eq!(CellWidth::of("Ａ"), CellWidth::WIDE);
-        assert_eq!(CellWidth::of("a\u{0301}"), CellWidth::NARROW);
-        assert_eq!(CellWidth::of("\u{0301}"), CellWidth::ZERO);
-        assert_eq!(CellWidth::of("\n"), CellWidth::ZERO);
-        assert_eq!(CellWidth::of("\r\n"), CellWidth::ZERO);
-        assert_eq!(CellWidth::of("\t"), CellWidth::ZERO);
-        assert_eq!(CellWidth::of("中\u{FE0E}"), CellWidth::WIDE);
-        assert_eq!(crate::TabStops::uniform(0), crate::TabStops::None);
-        assert_eq!(crate::TabStops::None.advance_from(3), None);
-
-        // Emoji & terminal-dependent clusters.
-        assert_eq!(CellWidth::of("👍🏽").cols(), 2);
-        assert!(CellWidth::of("👍🏽").is_terminal_dependent());
-        assert_eq!(CellWidth::of("👨‍👩‍👧‍👦").cols(), 2);
-        assert!(CellWidth::of("👨‍👩‍👧‍👦").is_terminal_dependent());
-        assert_eq!(CellWidth::of("🇨🇳").cols(), 2);
-        assert!(CellWidth::of("🇨🇳").is_terminal_dependent());
-        assert_eq!(CellWidth::of("❤️").cols(), 2);
-        assert!(CellWidth::of("❤️").is_terminal_dependent());
-        assert_eq!(CellWidth::of("❤\u{FE0E}").cols(), 1);
-        assert!(CellWidth::of("❤\u{FE0E}").is_terminal_dependent());
-        assert_eq!(CellWidth::of("1️⃣").cols(), 2);
-        assert!(CellWidth::of("1️⃣").is_terminal_dependent());
-        assert_eq!(CellWidth::of("✅").cols(), 2);
-
-        // Box-drawing & Braille ALWAYS stay 1 column even under AmbiguousWidth::Wide.
-        for ch in ["─", "│", "┌", "┼", "▀", "⣿", "⠀"] {
-            assert_eq!(
-                CellWidth::of_with(ch, AmbiguousWidth::Narrow),
-                CellWidth::NARROW
-            );
-            assert_eq!(
-                CellWidth::of_with(ch, AmbiguousWidth::Wide),
-                CellWidth::NARROW
-            );
-        }
-
-        // East Asian Ambiguous respects policy.
-        assert_eq!(CellWidth::of_with("★", AmbiguousWidth::Narrow).cols(), 1);
-        assert_eq!(CellWidth::of_with("★", AmbiguousWidth::Wide).cols(), 2);
-        assert_eq!(CellWidth::of("a").stability(), WidthStability::Stable);
-        let first_cluster = graphemes("★").next().unwrap();
-        assert_eq!(first_cluster.cell_width().cols(), 1);
-        assert_eq!(
-            first_cluster.cell_width_with(AmbiguousWidth::Wide).cols(),
-            2
-        );
-        assert_eq!(display_width("Hi，世界！👍🏽"), 2 + 2 + 4 + 2 + 2);
-        assert_eq!(display_width_with("★─", AmbiguousWidth::Wide), 3);
-    }
-
-    #[test]
-    fn line_breaks_never_split_zwj_or_skin_tone_clusters() {
-        let text = "👨‍👩‍👧‍👦👍🏽🇨🇳";
-        for brk in line_breaks(text) {
-            assert!(
-                is_grapheme_boundary(text, brk.offset),
-                "line break at {} split a grapheme cluster",
-                brk.offset
-            );
-        }
-    }
-
-    #[test]
-    fn thai_marks_stay_with_their_base() {
-        let text = "กิ่";
-        let clusters = graphemes(text).collect::<Vec<_>>();
-
-        assert_eq!(clusters.len(), 1);
-        assert_eq!(clusters[0].text, text);
-    }
-
-    #[test]
-    fn devanagari_linkers_keep_conjuncts_in_one_cluster() {
-        let text = "क्षत्रिय";
-        let clusters = graphemes(text).collect::<Vec<_>>();
-
-        assert_eq!(clusters.len(), 3);
-        assert_eq!(clusters[0].text, "क्ष");
-        assert_eq!(clusters[1].text, "त्रि");
-        assert_eq!(clusters[2].text, "य");
-    }
-
-    #[cfg(feature = "unicode")]
-    #[test]
-    fn thai_has_a_stable_script_identity() {
-        assert_eq!(Script::of('ก'), Script::Thai);
-        assert_eq!(Script::Thai.iso15924_tag(), *b"Thai");
-
-        let runs = script_runs("กิ่ ภาษา").collect::<Vec<_>>();
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].script, Script::Thai);
-    }
-
-    #[test]
-    fn line_breaks_preserve_words_and_cjk_punctuation() {
-        let latin = line_breaks("hello world").collect::<Vec<_>>();
-        let cjk = line_breaks("你好，世界").collect::<Vec<_>>();
-
-        assert!(latin.contains(&LineBreak {
-            offset: 6,
-            kind: LineBreakKind::Allowed,
-        }));
-        assert!(!cjk
-            .iter()
-            .any(|line_break| line_break.offset == "你好".len()));
-        assert_eq!(cjk.last().unwrap().kind, LineBreakKind::Mandatory);
-    }
-
-    #[test]
-    fn zero_width_space_is_an_explicit_break() {
-        let text = "ภาษา\u{200B}ไทย";
-        let breaks = line_breaks(text).collect::<Vec<_>>();
-
-        assert!(breaks.contains(&LineBreak {
-            offset: "ภาษา\u{200B}".len(),
-            kind: LineBreakKind::Allowed,
-        }));
-    }
-
-    #[test]
-    fn line_breaks_keep_bracket_edges_together() {
-        let text = "《文字》〉";
-        let offsets = line_breaks(text)
-            .filter(|line_break| line_break.kind == LineBreakKind::Allowed)
-            .map(|line_break| line_break.offset)
-            .collect::<Vec<_>>();
-
-        assert_eq!(offsets, ["《文".len()]);
-    }
-
-    #[cfg(feature = "unicode")]
-    #[test]
-    fn neutral_prefix_joins_the_first_strong_script() {
-        let text = "(العربية) Latin";
-        let runs = script_runs(text).collect::<Vec<_>>();
-
-        assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0].script, Script::Arabic);
-        assert_eq!(&text[runs[0].text.clone()], "(العربية) ");
-        assert_eq!(runs[1].script, Script::Latin);
-    }
-}
+#[path = "../tests/unit/unicode.rs"]
+mod tests;

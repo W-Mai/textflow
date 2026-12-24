@@ -10,7 +10,15 @@ repository = "https://github.com/W-Mai/textflow"
 homepage = "https://benign.host/textflow/"
 documentation = "https://docs.rs/textflow-rs"
 readme = "README.md"
-exclude = ["playground", "tools", ".local"]
+exclude = [
+    ".cargo/**",
+    ".github/**",
+    ".local/**",
+    "playground/**",
+    "proofs/**",
+    "tests/**",
+    "tools/**",
+]
 keywords = ["text", "layout", "shaping", "unicode", "no-std"]
 categories = ["text-processing", "no-std", "embedded"]
 
@@ -32,3 +40,6 @@ script-arabic = ["complex-shaping"]
 script-devanagari = ["complex-shaping"]
 
 [dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)', 'cfg(verus_verify_core)'] }

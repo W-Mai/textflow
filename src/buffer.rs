@@ -12,8 +12,8 @@ impl<'a, T> SliceWriter<'a, T> {
     }
 
     pub(crate) fn push(&mut self, value: T) {
-        if let Some(slot) = self.output.get_mut(self.required) {
-            *slot = value;
+        if self.required < self.output.len() {
+            self.output[self.required] = value;
         }
         self.required += 1;
     }
@@ -22,6 +22,17 @@ impl<'a, T> SliceWriter<'a, T> {
         self.required
             .checked_sub(1)
             .and_then(|index| self.output.get_mut(index))
+    }
+
+    #[cfg(any(feature = "shaping", verus_keep_ghost))]
+    pub(crate) const fn required(&self) -> usize {
+        self.required
+    }
+
+    #[cfg(any(feature = "shaping", verus_keep_ghost))]
+    pub(crate) fn written_mut(&mut self) -> &mut [T] {
+        let end = self.required.min(self.output.len());
+        &mut self.output[..end]
     }
 
     pub(crate) fn finish(self) -> Result<&'a [T], usize> {
@@ -34,17 +45,5 @@ impl<'a, T> SliceWriter<'a, T> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reports_exact_required_capacity_after_overflow() {
-        let mut output = [0; 1];
-        let mut writer = SliceWriter::new(&mut output);
-        writer.push(1);
-        writer.push(2);
-
-        assert_eq!(writer.finish(), Err(2));
-        assert_eq!(output, [1]);
-    }
-}
+#[path = "../tests/unit/buffer.rs"]
+mod tests;

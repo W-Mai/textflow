@@ -1,4 +1,9 @@
-use crate::unicode::{graphemes, is_extend_scalar};
+use crate::unicode::graphemes;
+use crate::unicode_math::{
+    is_ambiguous_scalar_u32, is_box_or_braille_scalar_u32, is_close_punctuation_scalar_u32,
+    is_emoji_presentation_scalar_u32, is_open_punctuation_scalar_u32, is_wide_non_emoji_scalar_u32,
+    is_zero_width_scalar_u32,
+};
 
 /// Column-width policy for East Asian Ambiguous characters (such as `★`, `…`, `※`).
 ///
@@ -239,277 +244,42 @@ pub fn display_width_with(text: &str, policy: AmbiguousWidth) -> usize {
 
 #[inline]
 pub(crate) fn is_box_or_braille(character: char) -> bool {
-    matches!(character as u32, 0x2500..=0x259F | 0x2800..=0x28FF)
+    is_box_or_braille_scalar_u32(character as u32)
 }
 
 #[inline]
 pub(crate) fn is_zero_width_scalar(character: char) -> bool {
-    let v = character as u32;
-    matches!(
-        v,
-        0x0000..=0x001F
-            | 0x007F..=0x009F
-            | 0x00AD
-            | 0x034F
-            | 0x1160..=0x11FF
-            | 0x200B..=0x200F
-            | 0x202A..=0x202E
-            | 0x2060..=0x206F
-            | 0xFEFF
-            | 0xE0000..=0xE01EF
-    ) || is_extend_scalar(v)
+    is_zero_width_scalar_u32(character as u32)
 }
 
 /// East Asian Wide / Fullwidth scalars excluding Emoji (`ExtendedPictographic`).
 #[inline]
 pub(crate) fn is_wide_non_emoji(character: char) -> bool {
-    matches!(
-        character as u32,
-        0x1100..=0x115F
-            | 0x2329..=0x232A
-            | 0x2E80..=0x303E
-            | 0x3040..=0xA4CF
-            | 0xA960..=0xA97C
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF00..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x16FE0..=0x16FE4
-            | 0x17000..=0x187F7
-            | 0x18800..=0x18CD5
-            | 0x1B000..=0x1B122
-            | 0x1B150..=0x1B152
-            | 0x1B164..=0x1B167
-            | 0x1B170..=0x1B2FB
-            | 0x20000..=0x3FFFD
-    )
+    is_wide_non_emoji_scalar_u32(character as u32)
 }
 
 /// Unicode `Emoji_Presentation=Yes` scalars (default 2-column emoji even without VS16).
 #[inline]
 pub(crate) fn is_emoji_presentation(character: char) -> bool {
-    matches!(
-        character as u32,
-        0x231A..=0x231B
-            | 0x23E9..=0x23EC
-            | 0x23F0
-            | 0x23F3
-            | 0x25FD..=0x25FE
-            | 0x2614..=0x2615
-            | 0x2648..=0x2653
-            | 0x267F
-            | 0x2693
-            | 0x26A1
-            | 0x26AA..=0x26AB
-            | 0x26BD..=0x26BE
-            | 0x26C4..=0x26C5
-            | 0x26CE
-            | 0x26D4
-            | 0x26EA
-            | 0x26F2..=0x26F3
-            | 0x26F5
-            | 0x26FA
-            | 0x26FD
-            | 0x2705
-            | 0x270A..=0x270B
-            | 0x2728
-            | 0x274C
-            | 0x274E
-            | 0x2753..=0x2755
-            | 0x2757
-            | 0x2795..=0x2797
-            | 0x27B0
-            | 0x27BF
-            | 0x2B1B..=0x2B1C
-            | 0x2B50
-            | 0x2B55
-            | 0x1F004
-            | 0x1F0CF
-            | 0x1F18E
-            | 0x1F191..=0x1F19A
-            | 0x1F201
-            | 0x1F21A
-            | 0x1F22F
-            | 0x1F232..=0x1F236
-            | 0x1F238..=0x1F23A
-            | 0x1F250..=0x1F251
-            | 0x1F300..=0x1F3FA
-            | 0x1F400..=0x1F6FF
-            | 0x1F7E0..=0x1F7EB
-            | 0x1F7F0
-            | 0x1F900..=0x1FAFF
-    )
-}
-
-/// Wide characters for CJK/Emoji line-breaking opportunities.
-#[inline]
-pub(crate) fn is_wide(character: char) -> bool {
-    is_wide_non_emoji(character) || is_emoji_presentation(character)
+    is_emoji_presentation_scalar_u32(character as u32)
 }
 
 /// Common East Asian Ambiguous symbols (explicitly excluding Box-Drawing & Braille).
 #[inline]
 pub(crate) fn is_ambiguous(character: char) -> bool {
-    let v = character as u32;
-    if is_box_or_braille(character) {
-        return false;
-    }
-    matches!(
-        v,
-        0x00A1
-            | 0x00A4
-            | 0x00A7..=0x00A8
-            | 0x00AA
-            | 0x00AE
-            | 0x00B0..=0x00B4
-            | 0x00B6..=0x00BA
-            | 0x00BC..=0x00BF
-            | 0x00D7
-            | 0x00F7
-            | 0x2010
-            | 0x2013..=0x2016
-            | 0x2018..=0x2019
-            | 0x201C..=0x201D
-            | 0x2020..=0x2022
-            | 0x2024..=0x2027
-            | 0x2030
-            | 0x2032..=0x2033
-            | 0x2035
-            | 0x203B
-            | 0x203E
-            | 0x2103
-            | 0x2105
-            | 0x2109
-            | 0x2113
-            | 0x2116
-            | 0x2121..=0x2122
-            | 0x212B
-            | 0x2153..=0x2154
-            | 0x215B..=0x215E
-            | 0x2160..=0x216B
-            | 0x2170..=0x2179
-            | 0x2190..=0x2199
-            | 0x21B8..=0x21B9
-            | 0x21D2
-            | 0x21D4
-            | 0x21E7
-            | 0x2200
-            | 0x2202..=0x2203
-            | 0x2207..=0x2208
-            | 0x220B
-            | 0x220F
-            | 0x2211
-            | 0x2215
-            | 0x221A
-            | 0x221D..=0x2220
-            | 0x2223
-            | 0x2225
-            | 0x2227..=0x222C
-            | 0x222E
-            | 0x2234..=0x2237
-            | 0x223C..=0x223D
-            | 0x2248
-            | 0x224C
-            | 0x2252
-            | 0x2260..=0x2261
-            | 0x2264..=0x2267
-            | 0x226A..=0x226B
-            | 0x226E..=0x226F
-            | 0x2282..=0x2283
-            | 0x2286..=0x2287
-            | 0x2295
-            | 0x2299
-            | 0x22A5
-            | 0x22BF
-            | 0x2312
-            | 0x2460..=0x24E9
-            | 0x24EB..=0x24FF
-            | 0x25A0..=0x25A1
-            | 0x25A3..=0x25A9
-            | 0x25B2..=0x25B3
-            | 0x25B6..=0x25B7
-            | 0x25BC..=0x25BD
-            | 0x25C0..=0x25C1
-            | 0x25C6..=0x25C8
-            | 0x25CB
-            | 0x25CE..=0x25D1
-            | 0x25E2..=0x25E5
-            | 0x25EF
-            | 0x2605..=0x2606
-            | 0x2609
-            | 0x260E..=0x260F
-            | 0x261C
-            | 0x261E
-            | 0x2640
-            | 0x2642
-            | 0x2660..=0x2661
-            | 0x2663..=0x2665
-            | 0x2667..=0x266A
-            | 0x266C..=0x266D
-            | 0x266F
-            | 0x273D
-            | 0x2776..=0x277F
-            | 0xFFFD
-    )
+    is_ambiguous_scalar_u32(character as u32)
 }
 
+#[inline]
 pub(crate) fn is_open_punctuation(character: char) -> bool {
-    matches!(
-        character,
-        '(' | '['
-            | '{'
-            | '<'
-            | '（'
-            | '「'
-            | '『'
-            | '【'
-            | '〔'
-            | '〈'
-            | '《'
-            | '⦗'
-            | '⟨'
-            | '‘'
-            | '“'
-    )
+    is_open_punctuation_scalar_u32(character as u32)
 }
 
+#[inline]
 pub(crate) fn is_close_punctuation(character: char) -> bool {
-    matches!(
-        character,
-        '.' | ','
-            | ';'
-            | ':'
-            | '!'
-            | '?'
-            | '。'
-            | '，'
-            | '、'
-            | '？'
-            | '！'
-            | '：'
-            | '；'
-            | ')'
-            | ']'
-            | '}'
-            | '>'
-            | '）'
-            | '」'
-            | '』'
-            | '】'
-            | '〕'
-            | '〉'
-            | '》'
-            | '⦘'
-            | '⟩'
-            | '’'
-            | '”'
-            | '|'
-            | '｜'
-            | '·'
-            | '/'
-            | '—'
-            | '～'
-    )
+    is_close_punctuation_scalar_u32(character as u32)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/properties.rs"]
+mod tests;

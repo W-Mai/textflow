@@ -1,16 +1,20 @@
 use crate::bidi::{BidiError, BidiRun, BidiText, Direction};
+use crate::layout_math;
 use crate::shaping::{
     CaretStop, FlowPoint, FontAccessError, FontFeature, FontId, GlyphId, LineEdges, PositionError,
     PositionedGlyph, ShapeError, ShapeRequest, ShapedGlyph, ShapedRun, TextRange, Typeface,
 };
 use crate::unicode::{
-    graphemes, hard_break_len, is_hard_break, line_breaks, script_runs, LineBreakKind,
+    graphemes, hard_break_len, is_hard_break, line_breaks, strong_script, LineBreakKind,
     LineBreakProvider, LineBreaks, Script,
 };
 use core::iter::Peekable;
 
 use crate::buffer::SliceWriter;
 use crate::TabStops;
+
+const LOGICAL_HARD_BREAK_BIT: u8 = 0x80;
+const LOGICAL_BIDI_LEVEL_MASK: u8 = 0x7F;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LogicalRun {
@@ -30,13 +34,39 @@ impl LogicalRun {
         }
     }
 
+    #[inline]
+    const fn new(text: TextRange, typeface: u16, script: Script, bidi_level: u8) -> Self {
+        Self {
+            text,
+            typeface,
+            script,
+            bidi_level: bidi_level & LOGICAL_BIDI_LEVEL_MASK,
+        }
+    }
+
+    #[inline]
+    const fn new_break(text: TextRange, script: Script, bidi_level: u8) -> Self {
+        Self {
+            text,
+            typeface: 0,
+            script,
+            bidi_level: (bidi_level & LOGICAL_BIDI_LEVEL_MASK) | LOGICAL_HARD_BREAK_BIT,
+        }
+    }
+
+    #[inline]
     const fn typeface_index(self) -> usize {
         self.typeface as usize
     }
 
-    #[cfg(test)]
-    const fn script(self) -> Script {
-        self.script
+    #[inline]
+    const fn bidi_level(self) -> u8 {
+        self.bidi_level & LOGICAL_BIDI_LEVEL_MASK
+    }
+
+    #[inline]
+    const fn is_hard_break(self) -> bool {
+        self.bidi_level & LOGICAL_HARD_BREAK_BIT != 0
     }
 }
 
@@ -133,6 +163,7 @@ impl<'a> LogicalRuns<'a> {
         if paragraph.end > u32::MAX as usize {
             return Err(LayoutError::InvalidRun);
         }
+        let single_face = typefaces.len() == 1;
         let mut writer = LogicalRunWriter::new(output);
         for bidi_run in bidi.logical_runs() {
             let bidi_start = bidi_run.text.start;
@@ -144,29 +175,99 @@ impl<'a> LogicalRuns<'a> {
             {
                 return Err(LayoutError::InvalidRun);
             }
-            for script_run in script_runs(&text[bidi_start..bidi_end]) {
-                let script_start = bidi_start + script_run.text.start;
-                let script_end = bidi_start + script_run.text.end;
-                for cluster in graphemes(&text[script_start..script_end]) {
-                    let start = script_start + cluster.range.start;
-                    let end = script_start + cluster.range.end;
-                    if is_hard_break(cluster.text) {
-                        writer.push_break(LogicalRun {
-                            text: TextRange::new(start as u32, end as u32),
-                            typeface: 0,
-                            script: script_run.script,
-                            bidi_level: bidi_run.level,
-                        });
+            let run_slice = &text[bidi_start..bidi_end];
+            let pending_neutral_start = writer.len();
+            if single_face && run_slice.is_ascii() {
+                let bytes = run_slice.as_bytes();
+                let mut has_latin = false;
+                let mut seg_start = 0usize;
+                let mut pos = 0usize;
+                while pos < bytes.len() {
+                    let b = bytes[pos];
+                    if b == b'\r' || b == b'\n' {
+                        let script = if has_latin {
+                            Script::Latin
+                        } else {
+                            Script::Common
+                        };
+                        if seg_start < pos {
+                            writer.push(LogicalRun::new(
+                                TextRange::new(
+                                    (bidi_start + seg_start) as u32,
+                                    (bidi_start + pos) as u32,
+                                ),
+                                0,
+                                script,
+                                bidi_run.level,
+                            ));
+                        }
+                        let brk_len = if b == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                            2
+                        } else {
+                            1
+                        };
+                        writer.push_break(LogicalRun::new_break(
+                            TextRange::new(
+                                (bidi_start + pos) as u32,
+                                (bidi_start + pos + brk_len) as u32,
+                            ),
+                            script,
+                            bidi_run.level,
+                        ));
+                        pos += brk_len;
+                        seg_start = pos;
                         continue;
                     }
-                    let typeface = select_typeface(cluster.text, typefaces)?;
-                    writer.push(LogicalRun {
-                        text: TextRange::new(start as u32, end as u32),
-                        typeface,
-                        script: script_run.script,
-                        bidi_level: bidi_run.level,
-                    });
+                    if !has_latin && b.is_ascii_alphabetic() {
+                        has_latin = true;
+                        writer.backfill_script(pending_neutral_start, Script::Latin);
+                    }
+                    pos += 1;
                 }
+                if seg_start < bytes.len() {
+                    let script = if has_latin {
+                        Script::Latin
+                    } else {
+                        Script::Common
+                    };
+                    writer.push(LogicalRun::new(
+                        TextRange::new((bidi_start + seg_start) as u32, bidi_end as u32),
+                        0,
+                        script,
+                        bidi_run.level,
+                    ));
+                }
+                continue;
+            }
+            let mut current_script: Option<Script> = None;
+            for cluster in graphemes(run_slice) {
+                let start = bidi_start + cluster.range.start;
+                let end = bidi_start + cluster.range.end;
+                let next_script = fast_strong_script(cluster.text);
+                if current_script.is_none() {
+                    if let Some(strong) = next_script {
+                        current_script = Some(strong);
+                        writer.backfill_script(pending_neutral_start, strong);
+                    }
+                } else if next_script.is_some() && next_script != current_script {
+                    current_script = next_script;
+                }
+                let script = current_script.unwrap_or(Script::Common);
+                if is_hard_break(cluster.text) {
+                    writer.push_break(LogicalRun::new_break(
+                        TextRange::new(start as u32, end as u32),
+                        script,
+                        bidi_run.level,
+                    ));
+                    continue;
+                }
+                let typeface = select_typeface(cluster.text, typefaces)?;
+                writer.push(LogicalRun::new(
+                    TextRange::new(start as u32, end as u32),
+                    typeface,
+                    script,
+                    bidi_run.level,
+                ));
             }
         }
         let runs = writer.finish()?;
@@ -174,11 +275,6 @@ impl<'a> LogicalRuns<'a> {
             text: TextRange::new(paragraph.start as u32, paragraph.end as u32),
             runs,
         })
-    }
-
-    #[cfg(test)]
-    const fn runs(&self) -> &[LogicalRun] {
-        self.runs
     }
 
     pub(crate) fn shape_into<'output>(
@@ -199,20 +295,22 @@ impl<'a> LogicalRuns<'a> {
             let Some(typeface) = typefaces.get(logical.typeface_index()) else {
                 return Err(LayoutError::InvalidRun);
             };
-            let range = logical.text.start as usize..logical.text.end as usize;
-            if is_hard_break(&text[range.clone()]) {
+            let level = logical.bidi_level();
+            if logical.is_hard_break() {
                 runs[run_index] = GlyphRun {
                     text: logical.text,
                     glyphs: TextRange::new(glyph_count as u32, glyph_count as u32),
-                    font_id: typeface.id(),
-                    bidi_level: logical.bidi_level,
+                    typeface_index: logical.typeface,
+                    bidi_level: level,
+                    flags: GLYPH_RUN_ALL_SAFE | GLYPH_RUN_DISJOINT_MONOTONIC,
                 };
                 continue;
             }
+            let range = logical.text.start as usize..logical.text.end as usize;
             let request = ShapeRequest::new(
                 text,
                 range,
-                crate::bidi::Direction::from_level(logical.bidi_level),
+                crate::bidi::Direction::from_level(level),
                 logical.script,
             )
             .with_features(features);
@@ -233,17 +331,18 @@ impl<'a> LogicalRuns<'a> {
             let end = glyph_count
                 .checked_add(count)
                 .ok_or(LayoutError::InvalidRun)?;
-            if end > glyphs.len()
-                || end > u32::MAX as usize
-                || !valid_shaped_output(&request, &glyphs[glyph_count..end])
-            {
+            if end > glyphs.len() || end > u32::MAX as usize {
                 return Err(LayoutError::InvalidTypefaceOutput { run: run_index });
             }
+            let Some(flags) = validate_shaped_output(&request, &glyphs[glyph_count..end]) else {
+                return Err(LayoutError::InvalidTypefaceOutput { run: run_index });
+            };
             runs[run_index] = GlyphRun {
                 text: logical.text,
                 glyphs: TextRange::new(glyph_count as u32, end as u32),
-                font_id: typeface.id(),
-                bidi_level: logical.bidi_level,
+                typeface_index: logical.typeface,
+                bidi_level: level,
+                flags,
             };
             glyph_count = end;
         }
@@ -260,19 +359,17 @@ impl<'a> LogicalRuns<'a> {
         typefaces: &[&dyn Typeface],
         features: &[FontFeature],
         broken: &BrokenLines<'_, '_>,
-        config: ParagraphConfig<'_>,
+        config: &ParagraphConfig<'_>,
         buffers: LayoutBuffers<'output>,
     ) -> Result<ParagraphLayout<'output>, LayoutError> {
-        ParagraphBuilder::new(config, buffers).layout(
-            LayoutInput {
-                text,
-                typefaces,
-                features,
-                logical: self.runs,
-                shaped: broken.shaped,
-            },
-            broken,
-        )
+        let input = LayoutInput {
+            text,
+            typefaces,
+            features,
+            logical: self.runs,
+            shaped: broken.shaped,
+        };
+        ParagraphBuilder::new(config, buffers).layout(&input, broken)
     }
 }
 
@@ -310,6 +407,14 @@ struct SyntheticRun {
     anchor: u32,
 }
 
+#[derive(Clone, Copy)]
+struct LineShapeContext<'a> {
+    line: BrokenLine,
+    line_run_end: usize,
+    line_origin_x: i32,
+    ellipsis_cached: Option<&'a [ShapedGlyph]>,
+}
+
 struct ParagraphBuilder<'output, 'config> {
     options: LayoutOptions,
     line_widths: Option<&'config dyn LineWidthProvider>,
@@ -317,10 +422,11 @@ struct ParagraphBuilder<'output, 'config> {
     run_count: usize,
     glyph_count: usize,
     caret_count: usize,
+    logical_cursor: usize,
 }
 
 impl<'output, 'config> ParagraphBuilder<'output, 'config> {
-    fn new(config: ParagraphConfig<'config>, buffers: LayoutBuffers<'output>) -> Self {
+    fn new(config: &ParagraphConfig<'config>, buffers: LayoutBuffers<'output>) -> Self {
         Self {
             options: config.options,
             line_widths: config.line_widths,
@@ -328,30 +434,26 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
             run_count: 0,
             glyph_count: 0,
             caret_count: 0,
+            logical_cursor: 0,
         }
     }
 
     fn layout(
         mut self,
-        input: LayoutInput<'_, '_>,
+        input: &LayoutInput<'_, '_>,
         broken: &BrokenLines<'_, '_>,
     ) -> Result<ParagraphLayout<'output>, LayoutError> {
         let line_count = broken.lines.len().min(self.options.max_lines);
         let truncates_lines = self.options.overflow == Overflow::Ellipsis
             && line_count > 0
             && (broken.truncated || line_count < broken.lines.len());
-        self.preflight(
-            input.text,
-            input.logical,
-            broken,
-            line_count,
-            truncates_lines,
-        )?;
+        self.preflight(input.logical, broken, line_count, truncates_lines)?;
         for (line_index, broken_line) in broken.lines[..line_count].iter().enumerate() {
             if truncates_lines && line_index + 1 == line_count {
-                self.push_ellipsized_line(input, line_index, *broken_line)?;
+                self.push_ellipsized_line(input, line_index, broken_line)?;
             } else {
-                self.push_line(input, line_index, *broken_line, None)?;
+                let saved_cursor = self.logical_cursor;
+                self.push_line(input, line_index, broken_line, None, None)?;
                 if self.options.overflow == Overflow::Ellipsis
                     && line_index + 1 == line_count
                     && self
@@ -364,7 +466,8 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
                     self.run_count = line_run_start;
                     self.glyph_count = line_glyph_start;
                     self.caret_count = line_caret_start;
-                    self.push_ellipsized_line(input, line_index, *broken_line)?;
+                    self.logical_cursor = saved_cursor;
+                    self.push_ellipsized_line(input, line_index, broken_line)?;
                 }
             }
         }
@@ -373,7 +476,6 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
 
     fn preflight(
         &self,
-        text: &str,
         logical: &[LogicalRun],
         broken: &BrokenLines<'_, '_>,
         line_count: usize,
@@ -387,23 +489,54 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
                 required: line_count,
             });
         }
+        if line_count > u32::MAX as usize {
+            return Err(LayoutError::CoordinateOverflow);
+        }
+        let upper_bound = logical
+            .len()
+            .saturating_mul(line_count)
+            .saturating_add(usize::from(ellipsized));
+        if upper_bound <= self.buffers.runs.len() && upper_bound <= u32::MAX as usize {
+            return Ok(());
+        }
+        self.preflight_exact_runs(logical, broken, line_count, ellipsized)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn preflight_exact_runs(
+        &self,
+        logical: &[LogicalRun],
+        broken: &BrokenLines<'_, '_>,
+        line_count: usize,
+        ellipsized: bool,
+    ) -> Result<(), LayoutError> {
+        let mut cursor = 0usize;
         let required_runs = broken.lines[..line_count]
             .iter()
             .try_fold(0usize, |count, line| {
-                let line_runs = logical
-                    .iter()
-                    .filter(|run| {
-                        intersection(run.text, line.text).is_some()
-                            && !is_hard_break(&text[run.text.start as usize..run.text.end as usize])
-                    })
-                    .count();
+                if line.text.start >= line.text.end {
+                    return Ok(count);
+                }
+                while cursor < logical.len() && logical[cursor].text.end <= line.text.start {
+                    cursor += 1;
+                }
+                let mut line_runs = 0usize;
+                for run in &logical[cursor..] {
+                    if run.text.start >= line.text.end {
+                        break;
+                    }
+                    if !run.is_hard_break() && intersection(run.text, line.text).is_some() {
+                        line_runs += 1;
+                    }
+                }
                 count
                     .checked_add(line_runs)
                     .ok_or(LayoutError::CoordinateOverflow)
             })?
             .checked_add(usize::from(ellipsized))
             .ok_or(LayoutError::CoordinateOverflow)?;
-        if required_runs > u32::MAX as usize || line_count > u32::MAX as usize {
+        if required_runs > u32::MAX as usize {
             return Err(LayoutError::CoordinateOverflow);
         }
         if self.buffers.runs.len() < required_runs {
@@ -416,13 +549,14 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
 
     fn push_line(
         &mut self,
-        input: LayoutInput<'_, '_>,
+        input: &LayoutInput<'_, '_>,
         line_index: usize,
-        broken: BrokenLine,
+        broken: &BrokenLine,
         synthetic: Option<SyntheticRun>,
+        ellipsis_cached: Option<&[ShapedGlyph]>,
     ) -> Result<(), LayoutError> {
         let line_run_start = self.run_count;
-        self.append_visual_runs(input.text, input.logical, input.typefaces, broken)?;
+        self.append_visual_runs(input.logical, input.typefaces, broken)?;
         reorder_visual_runs(&mut self.buffers.runs[line_run_start..self.run_count]);
         if let Some(synthetic) = synthetic {
             self.insert_synthetic_run(line_run_start, synthetic)?;
@@ -432,29 +566,17 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
         let line_glyph_start = self.glyph_count;
         let line_caret_start = self.caret_count;
         let mut pen = origin;
-        let line_run_end = self.run_count;
-        for run_index in line_run_start..self.run_count {
-            pen = self.shape_run(input, run_index, line_run_end, broken, origin.x, pen)?;
+        let shape_ctx = LineShapeContext {
+            line: *broken,
+            line_run_end: self.run_count,
+            line_origin_x: origin.x,
+            ellipsis_cached,
+        };
+        for run_index in line_run_start..shape_ctx.line_run_end {
+            pen = self.shape_run(input, run_index, &shape_ctx, pen)?;
         }
         if self.caret_count == line_caret_start && synthetic.is_none() {
-            let count = self
-                .caret_count
-                .checked_add(1)
-                .ok_or(LayoutError::CoordinateOverflow)?;
-            if count > u32::MAX as usize {
-                return Err(LayoutError::CoordinateOverflow);
-            }
-            let slot = self
-                .buffers
-                .carets
-                .get_mut(self.caret_count)
-                .ok_or(LayoutError::InsufficientCaretCapacity { minimum: count })?;
-            *slot = CaretStop {
-                text_offset: broken.text.start,
-                position: origin,
-                bidi_level: u8::from(self.options.direction == Direction::RightToLeft),
-            };
-            self.caret_count = count;
+            self.push_empty_line_caret(broken.text.start, origin)?;
         }
         let mut advance = pen
             .x
@@ -469,26 +591,18 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
                 .ok_or(LayoutError::CoordinateOverflow)?,
             y: origin.y,
         };
-        self.translate_line(line_glyph_start, line_caret_start, offset)?;
+        if offset != 0 {
+            self.translate_line(line_glyph_start, line_caret_start, offset)?;
+        }
         if justifies {
-            advance = self.justify_line(
+            advance = self.apply_justification(
                 input.text,
                 broken,
                 line_index,
-                line_glyph_start,
-                line_caret_start,
+                (line_glyph_start, line_caret_start),
                 advance,
+                &mut aligned_origin,
             )?;
-            if self.options.direction == Direction::RightToLeft {
-                let adjustment = self.alignment_offset(line_index, advance, false)?;
-                if adjustment > 0 {
-                    self.translate_line(line_glyph_start, line_caret_start, adjustment)?;
-                    aligned_origin.x = aligned_origin
-                        .x
-                        .checked_add(adjustment)
-                        .ok_or(LayoutError::CoordinateOverflow)?;
-                }
-            }
         }
         self.buffers.lines[line_index] = LayoutLine {
             text: broken.text,
@@ -501,11 +615,41 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn push_empty_line_caret(
+        &mut self,
+        text_offset: u32,
+        origin: FlowPoint,
+    ) -> Result<(), LayoutError> {
+        let count = self
+            .caret_count
+            .checked_add(1)
+            .ok_or(LayoutError::CoordinateOverflow)?;
+        if count > u32::MAX as usize {
+            return Err(LayoutError::CoordinateOverflow);
+        }
+        let slot = self
+            .buffers
+            .carets
+            .get_mut(self.caret_count)
+            .ok_or(LayoutError::InsufficientCaretCapacity { minimum: count })?;
+        *slot = CaretStop {
+            text_offset,
+            position: origin,
+            bidi_level: u8::from(self.options.direction == Direction::RightToLeft),
+        };
+        self.caret_count = count;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
     fn push_ellipsized_line(
         &mut self,
-        input: LayoutInput<'_, '_>,
+        input: &LayoutInput<'_, '_>,
         line_index: usize,
-        line: BrokenLine,
+        line: &BrokenLine,
     ) -> Result<(), LayoutError> {
         const ELLIPSIS: &str = "\u{2026}";
 
@@ -531,12 +675,19 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
             }
         };
         if count > self.buffers.scratch.len()
-            || !valid_shaped_output(&request, &self.buffers.scratch[..count])
+            || validate_shaped_output(&request, &self.buffers.scratch[..count]).is_none()
         {
             return Err(LayoutError::InvalidTypefaceOutput {
                 run: self.run_count,
             });
         }
+        let mut ellipsis_buf = [ShapedGlyph::default(); 4];
+        let ellipsis_cached = if !face.supports_complex_shaping() && count <= ellipsis_buf.len() {
+            ellipsis_buf[..count].copy_from_slice(&self.buffers.scratch[..count]);
+            Some(&ellipsis_buf[..count])
+        } else {
+            None
+        };
         let suffix_advance =
             self.buffers.scratch[..count]
                 .iter()
@@ -560,29 +711,43 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
             self.options.tab_stops,
         )?;
         loop {
-            let counts = (self.run_count, self.glyph_count, self.caret_count);
+            let counts = (
+                self.run_count,
+                self.glyph_count,
+                self.caret_count,
+                self.logical_cursor,
+            );
+            let candidate = BrokenLine {
+                text: TextRange::new(line.text.start, cutoff),
+                advance: 0,
+                end: LineEnd::Paragraph,
+            };
             self.push_line(
                 input,
                 line_index,
-                BrokenLine {
-                    text: TextRange::new(line.text.start, cutoff),
-                    advance: 0,
-                    end: LineEnd::Paragraph,
-                },
+                &candidate,
                 Some(SyntheticRun {
                     typeface,
                     font_id: face.id(),
                     anchor: cutoff,
                 }),
+                ellipsis_cached,
             )?;
             if self.buffers.lines[line_index].advance <= width || cutoff == line.text.start {
                 return Ok(());
             }
-            (self.run_count, self.glyph_count, self.caret_count) = counts;
+            (
+                self.run_count,
+                self.glyph_count,
+                self.caret_count,
+                self.logical_cursor,
+            ) = counts;
             cutoff = previous_cluster_start(input.shaped, line.text, cutoff)?;
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn insert_synthetic_run(
         &mut self,
         line_run_start: usize,
@@ -606,6 +771,7 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
             glyphs: TextRange::new(0, 0),
             font_id: synthetic.font_id,
             typeface_index: face,
+            logical_run_index: NO_LOGICAL_RUN,
             script: Script::Common,
             bidi_level: match self.options.direction {
                 Direction::LeftToRight => 0,
@@ -638,30 +804,29 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
         let Some(width) = self.width(line)? else {
             return Ok(0);
         };
-        let remaining = width
-            .checked_sub(advance)
-            .ok_or(LayoutError::CoordinateOverflow)?;
-        Ok(match (self.options.alignment, self.options.direction) {
-            (Alignment::Start, Direction::LeftToRight)
-            | (Alignment::End, Direction::RightToLeft) => 0,
-            (Alignment::Start, Direction::RightToLeft)
-            | (Alignment::End, Direction::LeftToRight) => remaining,
-            (Alignment::Center, _) => remaining / 2,
-            (Alignment::Justify, Direction::LeftToRight) => 0,
-            (Alignment::Justify, Direction::RightToLeft) if justifies => remaining.min(0),
-            (Alignment::Justify, Direction::RightToLeft) => remaining,
-        })
+        let align_code = match self.options.alignment {
+            Alignment::Start => layout_math::ALIGN_START,
+            Alignment::Center => layout_math::ALIGN_CENTER,
+            Alignment::End => layout_math::ALIGN_END,
+            Alignment::Justify => layout_math::ALIGN_JUSTIFY,
+        };
+        layout_math::alignment_offset_i32(
+            align_code,
+            self.options.direction == Direction::RightToLeft,
+            width,
+            advance,
+            justifies,
+        )
+        .ok_or(LayoutError::CoordinateOverflow)
     }
 
+    #[inline(never)]
     fn translate_line(
         &mut self,
         glyph_start: usize,
         caret_start: usize,
         offset: i32,
     ) -> Result<(), LayoutError> {
-        if offset == 0 {
-            return Ok(());
-        }
         for glyph in &mut self.buffers.glyphs[glyph_start..self.glyph_count] {
             glyph.origin.x = glyph
                 .origin
@@ -679,10 +844,37 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn apply_justification(
+        &mut self,
+        text: &str,
+        line: &BrokenLine,
+        line_index: usize,
+        starts: (usize, usize),
+        advance: i32,
+        aligned_origin: &mut FlowPoint,
+    ) -> Result<i32, LayoutError> {
+        let (glyph_start, caret_start) = starts;
+        let advance =
+            self.justify_line(text, line, line_index, glyph_start, caret_start, advance)?;
+        if self.options.direction == Direction::RightToLeft {
+            let adjustment = self.alignment_offset(line_index, advance, false)?;
+            if adjustment > 0 {
+                self.translate_line(glyph_start, caret_start, adjustment)?;
+                aligned_origin.x = aligned_origin
+                    .x
+                    .checked_add(adjustment)
+                    .ok_or(LayoutError::CoordinateOverflow)?;
+            }
+        }
+        Ok(advance)
+    }
+
     fn justify_line(
         &mut self,
         text: &str,
-        line: BrokenLine,
+        line: &BrokenLine,
         line_index: usize,
         glyph_start: usize,
         caret_start: usize,
@@ -711,8 +903,7 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
             return Ok(advance);
         }
         let gaps = i32::try_from(gaps).map_err(|_| LayoutError::CoordinateOverflow)?;
-        let each = remaining / gaps;
-        let mut remainder = remaining % gaps;
+        let (each, mut remainder) = layout_math::justify_gap_plan(remaining, gaps);
         let mut shift = 0i32;
         let (glyphs, carets) = (&mut self.buffers.glyphs, &mut self.buffers.carets);
         let glyphs = &mut glyphs[glyph_start..self.glyph_count];
@@ -761,28 +952,44 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
 
     fn append_visual_runs(
         &mut self,
-        source: &str,
         logical: &[LogicalRun],
         typefaces: &[&dyn Typeface],
-        broken: BrokenLine,
+        broken: &BrokenLine,
     ) -> Result<(), LayoutError> {
-        for logical in logical {
-            if is_hard_break(&source[logical.text.start as usize..logical.text.end as usize]) {
+        if broken.text.start >= broken.text.end {
+            return Ok(());
+        }
+        while self.logical_cursor < logical.len()
+            && logical[self.logical_cursor].text.end <= broken.text.start
+        {
+            self.logical_cursor += 1;
+        }
+        for (offset, logical_run) in logical[self.logical_cursor..].iter().enumerate() {
+            if logical_run.text.start >= broken.text.end {
+                break;
+            }
+            if logical_run.is_hard_break() {
                 continue;
             }
-            let Some(text) = intersection(logical.text, broken.text) else {
+            let Some(text) = intersection(logical_run.text, broken.text) else {
                 continue;
             };
-            let Some(typeface) = typefaces.get(logical.typeface_index()) else {
+            let Some(typeface) = typefaces.get(logical_run.typeface_index()) else {
                 return Err(LayoutError::InvalidRun);
             };
+            let logical_idx = self.logical_cursor + offset;
+            let logical_run_index = u16::try_from(logical_idx)
+                .ok()
+                .filter(|&idx| idx != NO_LOGICAL_RUN)
+                .unwrap_or(NO_LOGICAL_RUN);
             self.buffers.runs[self.run_count] = VisualRun {
                 text,
                 glyphs: TextRange::new(0, 0),
                 font_id: typeface.id(),
-                typeface_index: logical.typeface,
-                script: logical.script,
-                bidi_level: logical.bidi_level,
+                typeface_index: logical_run.typeface,
+                logical_run_index,
+                script: logical_run.script,
+                bidi_level: logical_run.bidi_level(),
                 synthetic: false,
             };
             self.run_count += 1;
@@ -791,13 +998,12 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
     }
 
     fn line_origin(&self, line_index: usize) -> Result<FlowPoint, LayoutError> {
-        let line = i32::try_from(line_index).map_err(|_| LayoutError::CoordinateOverflow)?;
-        let y = self
-            .options
-            .line_height
-            .checked_mul(line)
-            .and_then(|offset| self.options.origin.y.checked_add(offset))
-            .ok_or(LayoutError::CoordinateOverflow)?;
+        let y = layout_math::line_origin_y_i32(
+            self.options.origin.y,
+            self.options.line_height,
+            line_index,
+        )
+        .ok_or(LayoutError::CoordinateOverflow)?;
         Ok(FlowPoint {
             x: self.options.origin.x,
             y,
@@ -806,69 +1012,40 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
 
     fn shape_run(
         &mut self,
-        input: LayoutInput<'_, '_>,
+        input: &LayoutInput<'_, '_>,
         run_index: usize,
-        line_run_end: usize,
-        line: BrokenLine,
-        line_origin_x: i32,
+        ctx: &LineShapeContext<'_>,
         origin: FlowPoint,
     ) -> Result<FlowPoint, LayoutError> {
         let mut visual = self.buffers.runs[run_index];
-        let Some(typeface) = input.typefaces.get(visual.typeface_index as usize) else {
+        let Some(&typeface) = input.typefaces.get(visual.typeface_index as usize) else {
             return Err(LayoutError::InvalidRun);
         };
-        const ELLIPSIS: &str = "\u{2026}";
-        let (text, range, edges) = if visual.synthetic {
-            (ELLIPSIS, 0..ELLIPSIS.len(), LineEdges::BOTH)
-        } else {
-            (
-                input.text,
-                visual.text.start as usize..visual.text.end as usize,
-                line_edges(visual.text, drawable_line(input.text, line.text)),
-            )
-        };
-        let request = ShapeRequest::new(
-            text,
-            range,
-            crate::bidi::Direction::from_level(visual.bidi_level),
-            visual.script,
-        )
-        .with_features(input.features)
-        .with_line_edges(edges);
-        let count = match typeface.shape_into(&request, self.buffers.scratch) {
-            Ok(count) => count,
-            Err(ShapeError::InsufficientCapacity { required }) => {
-                return Err(LayoutError::InsufficientScratchCapacity { minimum: required });
+        let zero_style = self.options.spacing == TextSpacing::default()
+            && self.options.tab_stops == TabStops::None;
+
+        let reused = reuse_initial_glyphs(input.shaped, &visual, typeface, input.features);
+        let shaped_glyphs: &[ShapedGlyph] = match reused {
+            Some(reused) if zero_style => {
+                let glyph_end = self
+                    .glyph_count
+                    .checked_add(reused.len())
+                    .ok_or(LayoutError::CoordinateOverflow)?;
+                if ctx.line_origin_x != 0
+                    || glyph_end > self.buffers.glyphs.len()
+                    || glyph_end > u32::MAX as usize
+                {
+                    check_reused_advance_overflow(origin.x, ctx.line_origin_x, reused)?;
+                }
+                reused
             }
-            Err(error) => {
-                return Err(LayoutError::Shape {
-                    run: run_index,
-                    error,
-                });
+            other => {
+                let count = self.shape_run_slow(input, run_index, &visual, ctx, origin.x, other)?;
+                &self.buffers.scratch[..count]
             }
         };
-        if count > self.buffers.scratch.len()
-            || !valid_shaped_output(&request, &self.buffers.scratch[..count])
-        {
-            return Err(LayoutError::InvalidTypefaceOutput { run: run_index });
-        }
-        let rel_pen = origin
-            .x
-            .checked_sub(line_origin_x)
-            .ok_or(LayoutError::CoordinateOverflow)?;
-        apply_spacing_and_tabs(
-            text,
-            run_index + 1 < line_run_end,
-            self.options.spacing,
-            self.options.tab_stops,
-            rel_pen,
-            &mut self.buffers.scratch[..count],
-        )?;
-        if visual.synthetic {
-            for glyph in &mut self.buffers.scratch[..count] {
-                glyph.cluster = visual.text;
-            }
-        }
+
+        let count = shaped_glyphs.len();
         let glyph_end = self
             .glyph_count
             .checked_add(count)
@@ -883,7 +1060,7 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
             visual.font_id,
             visual.text,
             visual.bidi_level,
-            &self.buffers.scratch[..count],
+            shaped_glyphs,
         );
         let positioned = shaped
             .position_into(
@@ -910,6 +1087,112 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
         Ok(end)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn shape_run_slow(
+        &mut self,
+        input: &LayoutInput<'_, '_>,
+        run_index: usize,
+        visual: &VisualRun,
+        ctx: &LineShapeContext<'_>,
+        origin_x: i32,
+        reused: Option<&[ShapedGlyph]>,
+    ) -> Result<usize, LayoutError> {
+        const ELLIPSIS: &str = "\u{2026}";
+        let zero_style = self.options.spacing == TextSpacing::default()
+            && self.options.tab_stops == TabStops::None;
+
+        let (text, count) = if let Some(reused) = reused {
+            let count = reused.len();
+            if self.buffers.scratch.len() < count {
+                return Err(LayoutError::InsufficientScratchCapacity { minimum: count });
+            }
+            self.buffers.scratch[..count].copy_from_slice(reused);
+            (input.text, count)
+        } else if let (true, Some(cached)) = (visual.synthetic, ctx.ellipsis_cached) {
+            let count = cached.len();
+            if self.buffers.scratch.len() < count {
+                return Err(LayoutError::InsufficientScratchCapacity { minimum: count });
+            }
+            self.buffers.scratch[..count].copy_from_slice(cached);
+            (ELLIPSIS, count)
+        } else {
+            let Some(&typeface) = input.typefaces.get(visual.typeface_index as usize) else {
+                return Err(LayoutError::InvalidRun);
+            };
+            let (text, range, edges) = if visual.synthetic {
+                (ELLIPSIS, 0..ELLIPSIS.len(), LineEdges::BOTH)
+            } else {
+                (
+                    input.text,
+                    visual.text.start as usize..visual.text.end as usize,
+                    line_edges(visual.text, drawable_line(input.text, ctx.line.text)),
+                )
+            };
+            let request = ShapeRequest::new(
+                text,
+                range,
+                crate::bidi::Direction::from_level(visual.bidi_level),
+                visual.script,
+            )
+            .with_features(input.features)
+            .with_line_edges(edges);
+            let count = match typeface.shape_into(&request, self.buffers.scratch) {
+                Ok(count) => count,
+                Err(ShapeError::InsufficientCapacity { required }) => {
+                    return Err(LayoutError::InsufficientScratchCapacity { minimum: required });
+                }
+                Err(error) => {
+                    return Err(LayoutError::Shape {
+                        run: run_index,
+                        error,
+                    });
+                }
+            };
+            if count > self.buffers.scratch.len()
+                || validate_shaped_output(&request, &self.buffers.scratch[..count]).is_none()
+            {
+                return Err(LayoutError::InvalidTypefaceOutput { run: run_index });
+            }
+            (text, count)
+        };
+
+        if !zero_style {
+            let rel_pen = origin_x
+                .checked_sub(ctx.line_origin_x)
+                .ok_or(LayoutError::CoordinateOverflow)?;
+            apply_spacing_and_tabs(
+                text,
+                run_index + 1 < ctx.line_run_end,
+                self.options.spacing,
+                self.options.tab_stops,
+                rel_pen,
+                &mut self.buffers.scratch[..count],
+            )?;
+        } else {
+            let glyph_end = self
+                .glyph_count
+                .checked_add(count)
+                .ok_or(LayoutError::CoordinateOverflow)?;
+            if ctx.line_origin_x != 0
+                || glyph_end > self.buffers.glyphs.len()
+                || glyph_end > u32::MAX as usize
+            {
+                check_reused_advance_overflow(
+                    origin_x,
+                    ctx.line_origin_x,
+                    &self.buffers.scratch[..count],
+                )?;
+            }
+        }
+        if visual.synthetic {
+            for glyph in &mut self.buffers.scratch[..count] {
+                glyph.cluster = visual.text;
+            }
+        }
+        Ok(count)
+    }
+
     fn finish(self, line_count: usize) -> ParagraphLayout<'output> {
         ParagraphLayout {
             lines: &self.buffers.lines[..line_count],
@@ -918,6 +1201,24 @@ impl<'output, 'config> ParagraphBuilder<'output, 'config> {
             carets: &self.buffers.carets[..self.caret_count],
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn check_reused_advance_overflow(
+    origin_x: i32,
+    line_origin_x: i32,
+    glyphs: &[ShapedGlyph],
+) -> Result<(), LayoutError> {
+    let mut pen_x = origin_x
+        .checked_sub(line_origin_x)
+        .ok_or(LayoutError::CoordinateOverflow)?;
+    for glyph in glyphs {
+        pen_x = pen_x
+            .checked_add(glyph.advance.x)
+            .ok_or(LayoutError::CoordinateOverflow)?;
+    }
+    Ok(())
 }
 
 fn drawable_line(text: &str, mut line: TextRange) -> TextRange {
@@ -937,12 +1238,26 @@ fn drawable_line(text: &str, mut line: TextRange) -> TextRange {
 }
 
 fn line_edges(run: TextRange, line: TextRange) -> LineEdges {
-    match (run.start == line.start, run.end == line.end) {
-        (true, true) => LineEdges::BOTH,
-        (true, false) => LineEdges::START,
-        (false, true) => LineEdges::END,
-        (false, false) => LineEdges::NONE,
+    match layout_math::line_edges_bits(run.start, run.end, line.start, line.end) {
+        layout_math::LINE_EDGE_BOTH => LineEdges::BOTH,
+        layout_math::LINE_EDGE_START => LineEdges::START,
+        layout_math::LINE_EDGE_END => LineEdges::END,
+        _ => LineEdges::NONE,
     }
+}
+
+#[inline]
+const fn is_ascii_unicode_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\x0B' | b'\x0C' | b'\r')
+}
+
+#[inline]
+fn is_all_whitespace(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() == 1 {
+        return is_ascii_unicode_whitespace(bytes[0]);
+    }
+    text.chars().all(char::is_whitespace)
 }
 
 fn spacing_after(
@@ -951,6 +1266,9 @@ fn spacing_after(
     paragraph: TextRange,
     spacing: TextSpacing,
 ) -> Result<i32, LayoutError> {
+    if spacing.letter == 0 && spacing.word == 0 {
+        return Ok(0);
+    }
     if cluster.end >= paragraph.end
         || hard_break_len(&text[cluster.end as usize..paragraph.end as usize]) != 0
     {
@@ -981,6 +1299,16 @@ fn apply_spacing_and_tabs(
     mut pen_x: i32,
     glyphs: &mut [ShapedGlyph],
 ) -> Result<(), LayoutError> {
+    let has_tabs = tab_stops != TabStops::None;
+    let has_spacing = spacing != TextSpacing::default();
+    if !has_tabs && !has_spacing {
+        for glyph in glyphs.iter() {
+            pen_x = pen_x
+                .checked_add(glyph.advance.x)
+                .ok_or(LayoutError::CoordinateOverflow)?;
+        }
+        return Ok(());
+    }
     let mut start = 0;
     while start < glyphs.len() {
         let cluster = glyphs[start].cluster;
@@ -988,7 +1316,7 @@ fn apply_spacing_and_tabs(
         while end < glyphs.len() && glyphs[end].cluster == cluster {
             end += 1;
         }
-        if is_tab_cluster(text, cluster) {
+        if has_tabs && is_tab_cluster(text, cluster) {
             if let Some(tab_adv) = tab_advance_i32(tab_stops, pen_x)? {
                 glyphs[start].advance.x = tab_adv;
                 for extra_glyph in &mut glyphs[start + 1..end] {
@@ -1001,7 +1329,7 @@ fn apply_spacing_and_tabs(
                 continue;
             }
         }
-        if end < glyphs.len() || has_following_run {
+        if has_spacing && (end < glyphs.len() || has_following_run) {
             let extra = cluster_spacing(text, cluster, spacing)?;
             glyphs[end - 1].advance.x = glyphs[end - 1]
                 .advance
@@ -1024,13 +1352,29 @@ fn cluster_spacing(
     cluster: TextRange,
     spacing: TextSpacing,
 ) -> Result<i32, LayoutError> {
+    if spacing.letter == 0 && spacing.word == 0 {
+        return Ok(0);
+    }
     let value = text
         .get(cluster.start as usize..cluster.end as usize)
         .ok_or(LayoutError::InvalidRun)?;
-    if value
-        .chars()
-        .any(|character| matches!(character, '\r' | '\n'))
-    {
+    let bytes = value.as_bytes();
+    if bytes.len() == 1 {
+        let b = bytes[0];
+        if b == b'\r' || b == b'\n' {
+            return Ok(0);
+        }
+        let word = if is_ascii_unicode_whitespace(b) {
+            spacing.word
+        } else {
+            0
+        };
+        return spacing
+            .letter
+            .checked_add(word)
+            .ok_or(LayoutError::CoordinateOverflow);
+    }
+    if bytes.iter().any(|&b| b == b'\r' || b == b'\n') {
         return Ok(0);
     }
     let word = if !value.is_empty() && value.chars().all(char::is_whitespace) {
@@ -1057,7 +1401,7 @@ fn justification_gap(text: &str, cluster: TextRange, content_end: u32) -> bool {
     cluster.end <= content_end
         && text
             .get(cluster.start as usize..cluster.end as usize)
-            .is_some_and(|value| !value.is_empty() && value.chars().all(char::is_whitespace))
+            .is_some_and(|value| !value.is_empty() && is_all_whitespace(value))
 }
 
 fn fit_prefix(
@@ -1068,49 +1412,123 @@ fn fit_prefix(
     spacing: TextSpacing,
     tab_stops: TabStops,
 ) -> Result<u32, LayoutError> {
-    let mut glyphs = LogicalGlyphs::new(shaped).peekable();
+    if line.start >= line.end {
+        return Ok(line.start);
+    }
+    let all_safe_mono = shaped.all_runs_safe_monotonic();
+    let has_spacing = spacing.letter != 0 || spacing.word != 0;
+    let has_tabs = tab_stops != TabStops::None;
+    let start_run = run_first_end_gt(shaped.runs, line.start);
+    let end_run = run_first_start_ge(shaped.runs, line.end);
     let mut width = 0i32;
     let mut cutoff = line.start;
-    while let Some(first) = glyphs.next() {
-        let cluster = first.cluster;
-        let mut advance = first.advance.x;
-        while let Some(next) = glyphs.peek() {
-            if next.cluster != cluster {
-                break;
-            }
-            advance = advance
-                .checked_add(next.advance.x)
-                .ok_or(LayoutError::CoordinateOverflow)?;
-            glyphs.next();
-        }
-        if cluster.start < line.start || cluster.end > line.end {
+    for (rel_run, run) in shaped.runs[start_run..end_run].iter().enumerate() {
+        let glyphs = &shaped.glyphs[run.glyphs.start as usize..run.glyphs.end as usize];
+        if glyphs.is_empty() {
             continue;
         }
-        if is_tab_cluster(text, cluster) {
-            if let Some(tab_adv) = tab_advance_i32(tab_stops, width)? {
-                advance = tab_adv;
+        if run.bidi_level & 1 == 0 {
+            let mut i = if rel_run == 0 && run.is_disjoint_monotonic() {
+                match line.start.checked_add(1) {
+                    Some(target) => glyph_ltr_end_ge(glyphs, target),
+                    None => glyphs.len(),
+                }
             } else {
-                advance = advance
-                    .checked_add(cluster_spacing(text, cluster, spacing)?)
+                0
+            };
+            while i < glyphs.len() {
+                let cluster = glyphs[i].cluster;
+                let mut advance = glyphs[i].advance.x;
+                i += 1;
+                while i < glyphs.len() && glyphs[i].cluster == cluster {
+                    advance = advance
+                        .checked_add(glyphs[i].advance.x)
+                        .ok_or(LayoutError::CoordinateOverflow)?;
+                    i += 1;
+                }
+                if cluster.start < line.start || cluster.end > line.end {
+                    continue;
+                }
+                if has_tabs && is_tab_cluster(text, cluster) {
+                    if let Some(tab_adv) = tab_advance_i32(tab_stops, width)? {
+                        advance = tab_adv;
+                    } else if has_spacing {
+                        advance = advance
+                            .checked_add(cluster_spacing(text, cluster, spacing)?)
+                            .ok_or(LayoutError::CoordinateOverflow)?;
+                    }
+                } else if has_spacing {
+                    advance = advance
+                        .checked_add(cluster_spacing(text, cluster, spacing)?)
+                        .ok_or(LayoutError::CoordinateOverflow)?;
+                }
+                let next = width
+                    .checked_add(advance)
                     .ok_or(LayoutError::CoordinateOverflow)?;
+                if next > max_width {
+                    return Ok(cutoff);
+                }
+                width = next;
+                let content = text
+                    .get(cluster.start as usize..cluster.end as usize)
+                    .ok_or(LayoutError::InvalidRun)?;
+                if !is_all_whitespace(content)
+                    && (all_safe_mono || shaped.is_safe_break(cluster.end))
+                {
+                    cutoff = cluster.end;
+                }
             }
         } else {
-            advance = advance
-                .checked_add(cluster_spacing(text, cluster, spacing)?)
-                .ok_or(LayoutError::CoordinateOverflow)?;
-        }
-        let next = width
-            .checked_add(advance)
-            .ok_or(LayoutError::CoordinateOverflow)?;
-        if next > max_width {
-            break;
-        }
-        width = next;
-        let content = text
-            .get(cluster.start as usize..cluster.end as usize)
-            .ok_or(LayoutError::InvalidRun)?;
-        if !content.chars().all(char::is_whitespace) && shaped.is_safe_break(cluster.end) {
-            cutoff = cluster.end;
+            let mut i = if rel_run == 0 && run.is_disjoint_monotonic() {
+                match line.start.checked_add(1) {
+                    Some(target) => glyph_rtl_end_lt(glyphs, target),
+                    None => 0,
+                }
+            } else {
+                glyphs.len()
+            };
+            while i > 0 {
+                i -= 1;
+                let cluster = glyphs[i].cluster;
+                let mut advance = glyphs[i].advance.x;
+                while i > 0 && glyphs[i - 1].cluster == cluster {
+                    i -= 1;
+                    advance = advance
+                        .checked_add(glyphs[i].advance.x)
+                        .ok_or(LayoutError::CoordinateOverflow)?;
+                }
+                if cluster.start < line.start || cluster.end > line.end {
+                    continue;
+                }
+                if has_tabs && is_tab_cluster(text, cluster) {
+                    if let Some(tab_adv) = tab_advance_i32(tab_stops, width)? {
+                        advance = tab_adv;
+                    } else if has_spacing {
+                        advance = advance
+                            .checked_add(cluster_spacing(text, cluster, spacing)?)
+                            .ok_or(LayoutError::CoordinateOverflow)?;
+                    }
+                } else if has_spacing {
+                    advance = advance
+                        .checked_add(cluster_spacing(text, cluster, spacing)?)
+                        .ok_or(LayoutError::CoordinateOverflow)?;
+                }
+                let next = width
+                    .checked_add(advance)
+                    .ok_or(LayoutError::CoordinateOverflow)?;
+                if next > max_width {
+                    return Ok(cutoff);
+                }
+                width = next;
+                let content = text
+                    .get(cluster.start as usize..cluster.end as usize)
+                    .ok_or(LayoutError::InvalidRun)?;
+                if !is_all_whitespace(content)
+                    && (all_safe_mono || shaped.is_safe_break(cluster.end))
+                {
+                    cutoff = cluster.end;
+                }
+            }
         }
     }
     Ok(cutoff)
@@ -1122,13 +1540,56 @@ fn previous_cluster_start(
     cutoff: u32,
 ) -> Result<u32, LayoutError> {
     let mut previous = line.start;
-    for glyph in LogicalGlyphs::new(shaped) {
-        let cluster = glyph.cluster;
-        if cluster.start < line.start || cluster.end > line.end || cluster.end >= cutoff {
-            continue;
+    let end_run = run_first_start_ge(shaped.runs, cutoff);
+    for run in shaped.runs[..end_run].iter().rev() {
+        if run.text.end <= line.start {
+            break;
         }
-        if shaped.is_safe_break(cluster.end) {
-            previous = previous.max(cluster.end);
+        let glyphs = &shaped.glyphs[run.glyphs.start as usize..run.glyphs.end as usize];
+        let monotonic = run.is_disjoint_monotonic();
+        if run.bidi_level & 1 == 0 {
+            let slice = if monotonic {
+                let hi = glyph_ltr_end_ge(glyphs, cutoff);
+                &glyphs[..hi]
+            } else {
+                glyphs
+            };
+            for glyph in slice.iter().rev() {
+                let cluster = glyph.cluster;
+                if cluster.start >= line.start
+                    && cluster.end <= line.end
+                    && cluster.end < cutoff
+                    && shaped.is_safe_break(cluster.end)
+                {
+                    if monotonic {
+                        return Ok(cluster.end);
+                    }
+                    previous = previous.max(cluster.end);
+                }
+            }
+        } else {
+            let slice = if monotonic {
+                let lo = glyph_rtl_end_lt(glyphs, cutoff);
+                &glyphs[lo..]
+            } else {
+                glyphs
+            };
+            for glyph in slice.iter() {
+                let cluster = glyph.cluster;
+                if cluster.start >= line.start
+                    && cluster.end <= line.end
+                    && cluster.end < cutoff
+                    && shaped.is_safe_break(cluster.end)
+                {
+                    if monotonic {
+                        return Ok(cluster.end);
+                    }
+                    previous = previous.max(cluster.end);
+                }
+            }
+        }
+        if previous > line.start {
+            return Ok(previous);
         }
     }
     Ok(previous)
@@ -1144,6 +1605,23 @@ impl<'a> LogicalRunWriter<'a> {
         Self {
             output: SliceWriter::new(output),
             last: None,
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.output.required()
+    }
+
+    fn backfill_script(&mut self, from: usize, script: Script) {
+        if let Some(tail) = self.output.written_mut().get_mut(from..) {
+            for run in tail {
+                run.script = script;
+            }
+        }
+        if from < self.output.required() {
+            if let Some(last) = self.last.as_mut() {
+                last.script = script;
+            }
         }
     }
 
@@ -1177,7 +1655,30 @@ impl<'a> LogicalRunWriter<'a> {
     }
 }
 
+#[inline]
+fn fast_strong_script(cluster: &str) -> Option<Script> {
+    let bytes = cluster.as_bytes();
+    if bytes.len() == 1 {
+        return bytes[0].is_ascii_alphabetic().then_some(Script::Latin);
+    }
+    if bytes.len() == 3
+        && ((0xE5..=0xE9).contains(&bytes[0]) || (bytes[0] == 0xE4 && bytes[1] != 0xB7))
+    {
+        return Some(Script::Han);
+    }
+    strong_script_slow(cluster)
+}
+
+#[cold]
+#[inline(never)]
+fn strong_script_slow(cluster: &str) -> Option<Script> {
+    strong_script(cluster)
+}
+
 fn select_typeface(grapheme: &str, typefaces: &[&dyn Typeface]) -> Result<u16, FontAccessError> {
+    if typefaces.len() == 1 {
+        return Ok(0);
+    }
     for (index, typeface) in typefaces.iter().enumerate() {
         if typeface.covers(grapheme)? {
             return Ok(index as u16);
@@ -1186,22 +1687,39 @@ fn select_typeface(grapheme: &str, typefaces: &[&dyn Typeface]) -> Result<u16, F
     Ok(0)
 }
 
+const GLYPH_RUN_ALL_SAFE: u8 = 1 << 0;
+const GLYPH_RUN_DISJOINT_MONOTONIC: u8 = 1 << 1;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct GlyphRun {
     text: TextRange,
     glyphs: TextRange,
-    font_id: FontId,
+    typeface_index: u16,
     bidi_level: u8,
+    flags: u8,
 }
+
+const _: () = assert!(core::mem::size_of::<GlyphRun>() <= 24);
 
 impl GlyphRun {
     pub(crate) const fn empty() -> Self {
         Self {
             text: TextRange::new(0, 0),
             glyphs: TextRange::new(0, 0),
-            font_id: FontId::new(0),
+            typeface_index: 0,
             bidi_level: 0,
+            flags: 0,
         }
+    }
+
+    #[inline]
+    const fn all_safe(self) -> bool {
+        self.flags & GLYPH_RUN_ALL_SAFE != 0
+    }
+
+    #[inline]
+    const fn is_disjoint_monotonic(self) -> bool {
+        self.flags & GLYPH_RUN_DISJOINT_MONOTONIC != 0
     }
 }
 
@@ -1231,77 +1749,90 @@ pub struct TextSpacing {
 }
 
 impl ShapedText<'_> {
-    #[cfg(test)]
-    const fn glyphs(&self) -> &[ShapedGlyph] {
-        self.glyphs
+    fn all_runs_safe_monotonic(&self) -> bool {
+        let mut prev_end = self.text.start;
+        for run in self.runs {
+            if !run.all_safe()
+                || !run.is_disjoint_monotonic()
+                || run.text.start < prev_end
+                || run.text.start > run.text.end
+                || run.text.end > self.text.end
+            {
+                return false;
+            }
+            prev_end = run.text.end;
+        }
+        true
     }
 
-    #[cfg(test)]
-    const fn runs(&self) -> &[GlyphRun] {
-        self.runs
-    }
-
-    #[cfg(test)]
-    fn run(&self, index: usize) -> Option<ShapedRun<'_>> {
-        let run = *self.runs.get(index)?;
-        let glyphs = self
-            .glyphs
-            .get(run.glyphs.start as usize..run.glyphs.end as usize)?;
-        Some(ShapedRun::new(
-            run.font_id,
-            run.text,
-            run.bidi_level,
-            glyphs,
-        ))
-    }
-
-    pub fn is_safe_break(&self, offset: u32) -> bool {
+    pub(crate) fn is_safe_break(&self, offset: u32) -> bool {
         if offset == self.text.start || offset == self.text.end {
             return true;
         }
         if offset < self.text.start || offset > self.text.end {
             return false;
         }
-        !self.glyphs.iter().any(|glyph| {
-            glyph.cluster.start < offset && offset < glyph.cluster.end
-                || glyph.cluster.start == offset && glyph.unsafe_to_break()
-        })
-    }
-
-    #[cfg(test)]
-    fn break_into<'shaped, 'output>(
-        &'shaped self,
-        text: &str,
-        max_width: i32,
-        mode: WrapMode,
-        spacing: TextSpacing,
-        output: &'output mut [BrokenLine],
-    ) -> Result<BrokenLines<'shaped, 'output>, LayoutError> {
-        self.break_into_with_provider(text, BreakConfig::new(max_width, mode, spacing), output)
-    }
-
-    /// Breaks shaped text with additional opportunities supplied by `provider`.
-    #[cfg(test)]
-    fn break_into_with<'shaped, 'output>(
-        &'shaped self,
-        text: &str,
-        max_width: i32,
-        mode: WrapMode,
-        spacing: TextSpacing,
-        provider: &dyn LineBreakProvider,
-        output: &'output mut [BrokenLine],
-    ) -> Result<BrokenLines<'shaped, 'output>, LayoutError> {
-        self.break_into_with_provider(
-            text,
-            BreakConfig::new(max_width, mode, spacing).with_breaks(provider),
-            output,
-        )
+        let run_idx = run_first_end_gt(self.runs, offset);
+        let Some(run) = self.runs.get(run_idx) else {
+            return true;
+        };
+        if offset < run.text.start {
+            return true;
+        }
+        let glyphs = &self.glyphs[run.glyphs.start as usize..run.glyphs.end as usize];
+        if glyphs.is_empty() {
+            return true;
+        }
+        if !run.is_disjoint_monotonic() {
+            return !glyphs.iter().any(|glyph| {
+                glyph.cluster.start < offset && offset < glyph.cluster.end
+                    || glyph.cluster.start == offset && glyph.unsafe_to_break()
+            });
+        }
+        if run.bidi_level & 1 == 0 {
+            let idx = glyph_ltr_start_ge(glyphs, offset);
+            if idx > 0 && glyphs[idx - 1].cluster.end > offset {
+                return false;
+            }
+            if !run.all_safe() {
+                for glyph in &glyphs[idx..] {
+                    if glyph.cluster.start != offset {
+                        break;
+                    }
+                    if glyph.unsafe_to_break() {
+                        return false;
+                    }
+                }
+            }
+            true
+        } else {
+            let idx = match offset.checked_add(1) {
+                Some(target) => glyph_rtl_start_lt(glyphs, target),
+                None => 0,
+            };
+            if idx < glyphs.len() {
+                if glyphs[idx].cluster.start < offset && offset < glyphs[idx].cluster.end {
+                    return false;
+                }
+                if !run.all_safe() {
+                    for glyph in &glyphs[idx..] {
+                        if glyph.cluster.start != offset {
+                            break;
+                        }
+                        if glyph.unsafe_to_break() {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
     }
 
     pub(crate) fn break_into_with_provider<'shaped, 'output>(
         &'shaped self,
         text: &str,
-        config: BreakConfig<'_>,
+        config: &BreakConfig<'_>,
         output: &'output mut [BrokenLine],
     ) -> Result<BrokenLines<'shaped, 'output>, LayoutError> {
         if config.max_width < 0 {
@@ -1316,28 +1847,218 @@ impl ShapedText<'_> {
         {
             return Err(LayoutError::InvalidRun);
         }
-        let breaks = line_breaks(&text[start..end]).peekable();
-        let mut breaker = LineBreaker::new(self, text, config, breaks, output);
-        let mut glyphs = LogicalGlyphs::new(self).peekable();
-        while let Some(first) = glyphs.next() {
-            let cluster = first.cluster;
-            let mut advance = first.advance.x;
-            while let Some(next) = glyphs.peek() {
-                if next.cluster != cluster {
-                    break;
-                }
-                advance = advance
-                    .checked_add(next.advance.x)
-                    .ok_or(LayoutError::CoordinateOverflow)?;
-                glyphs.next();
+        let slice = &text[start..end];
+        if config.mode == WrapMode::NoWrap
+            && config.breaks.is_none()
+            && config.widths.is_none()
+            && !slice.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
+        {
+            return self.break_no_wrap_single_line(text, config, output);
+        }
+        let all_safe_mono = self.all_runs_safe_monotonic();
+        let has_spacing = config.spacing.letter != 0 || config.spacing.word != 0;
+        let breaks = line_breaks(slice).peekable();
+        let mut breaker = LineBreaker::new(self, text, config, all_safe_mono, breaks, output);
+        for run in self.runs {
+            let glyphs = &self.glyphs[run.glyphs.start as usize..run.glyphs.end as usize];
+            if glyphs.is_empty() {
+                continue;
             }
-            advance = advance
-                .checked_add(spacing_after(text, cluster, self.text, config.spacing)?)
-                .ok_or(LayoutError::CoordinateOverflow)?;
-            breaker.add_cluster(cluster, advance)?;
+            if run.bidi_level & 1 == 0 {
+                let mut i = 0;
+                while i < glyphs.len() {
+                    let cluster = glyphs[i].cluster;
+                    let mut advance = glyphs[i].advance.x;
+                    i += 1;
+                    while i < glyphs.len() && glyphs[i].cluster == cluster {
+                        advance = advance
+                            .checked_add(glyphs[i].advance.x)
+                            .ok_or(LayoutError::CoordinateOverflow)?;
+                        i += 1;
+                    }
+                    if has_spacing {
+                        advance = advance
+                            .checked_add(spacing_after(text, cluster, self.text, config.spacing)?)
+                            .ok_or(LayoutError::CoordinateOverflow)?;
+                    }
+                    breaker.add_cluster(cluster, advance)?;
+                }
+            } else {
+                break_rtl_run(
+                    text,
+                    self.text,
+                    glyphs,
+                    has_spacing,
+                    config.spacing,
+                    &mut breaker,
+                )?;
+            }
         }
         breaker.finish()
     }
+
+    fn break_no_wrap_single_line<'shaped, 'output>(
+        &'shaped self,
+        text: &str,
+        config: &BreakConfig<'_>,
+        output: &'output mut [BrokenLine],
+    ) -> Result<BrokenLines<'shaped, 'output>, LayoutError> {
+        if self.text.start == self.text.end {
+            return Ok(BrokenLines {
+                shaped: self,
+                lines: &output[..0],
+                truncated: false,
+            });
+        }
+        if config.max_lines == 0 {
+            return Ok(BrokenLines {
+                shaped: self,
+                lines: &output[..0],
+                truncated: true,
+            });
+        }
+        let has_spacing = config.spacing.letter != 0 || config.spacing.word != 0;
+        let has_tabs = config.tab_stops != TabStops::None;
+        let advance = if !has_spacing && !has_tabs {
+            let mut total = 0i32;
+            for run in self.runs {
+                let glyphs = &self.glyphs[run.glyphs.start as usize..run.glyphs.end as usize];
+                if run.bidi_level & 1 == 0 {
+                    for glyph in glyphs {
+                        total = total
+                            .checked_add(glyph.advance.x)
+                            .ok_or(LayoutError::CoordinateOverflow)?;
+                    }
+                } else {
+                    for glyph in glyphs.iter().rev() {
+                        total = total
+                            .checked_add(glyph.advance.x)
+                            .ok_or(LayoutError::CoordinateOverflow)?;
+                    }
+                }
+            }
+            total
+        } else {
+            self.sum_no_wrap_styled(text, config.spacing, config.tab_stops)?
+        };
+        if output.is_empty() {
+            return Err(LayoutError::InsufficientLineCapacity { required: 1 });
+        }
+        output[0] = BrokenLine {
+            text: self.text,
+            advance,
+            end: LineEnd::Paragraph,
+        };
+        Ok(BrokenLines {
+            shaped: self,
+            lines: &output[..1],
+            truncated: false,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sum_no_wrap_styled(
+        &self,
+        text: &str,
+        spacing: TextSpacing,
+        tab_stops: TabStops,
+    ) -> Result<i32, LayoutError> {
+        let has_spacing = spacing.letter != 0 || spacing.word != 0;
+        let has_tabs = tab_stops != TabStops::None;
+        let mut total = 0i32;
+        for run in self.runs {
+            let glyphs = &self.glyphs[run.glyphs.start as usize..run.glyphs.end as usize];
+            if glyphs.is_empty() {
+                continue;
+            }
+            if run.bidi_level & 1 == 0 {
+                let mut i = 0;
+                while i < glyphs.len() {
+                    let cluster = glyphs[i].cluster;
+                    let mut adv = glyphs[i].advance.x;
+                    i += 1;
+                    while i < glyphs.len() && glyphs[i].cluster == cluster {
+                        adv = adv
+                            .checked_add(glyphs[i].advance.x)
+                            .ok_or(LayoutError::CoordinateOverflow)?;
+                        i += 1;
+                    }
+                    if has_spacing {
+                        adv = adv
+                            .checked_add(spacing_after(text, cluster, self.text, spacing)?)
+                            .ok_or(LayoutError::CoordinateOverflow)?;
+                    }
+                    if has_tabs && is_tab_cluster(text, cluster) {
+                        if let Some(tab_adv) = tab_advance_i32(tab_stops, total)? {
+                            adv = tab_adv;
+                        }
+                    }
+                    total = total
+                        .checked_add(adv)
+                        .ok_or(LayoutError::CoordinateOverflow)?;
+                }
+            } else {
+                let mut i = glyphs.len();
+                while i > 0 {
+                    i -= 1;
+                    let cluster = glyphs[i].cluster;
+                    let mut adv = glyphs[i].advance.x;
+                    while i > 0 && glyphs[i - 1].cluster == cluster {
+                        i -= 1;
+                        adv = adv
+                            .checked_add(glyphs[i].advance.x)
+                            .ok_or(LayoutError::CoordinateOverflow)?;
+                    }
+                    if has_spacing {
+                        adv = adv
+                            .checked_add(spacing_after(text, cluster, self.text, spacing)?)
+                            .ok_or(LayoutError::CoordinateOverflow)?;
+                    }
+                    if has_tabs && is_tab_cluster(text, cluster) {
+                        if let Some(tab_adv) = tab_advance_i32(tab_stops, total)? {
+                            adv = tab_adv;
+                        }
+                    }
+                    total = total
+                        .checked_add(adv)
+                        .ok_or(LayoutError::CoordinateOverflow)?;
+                }
+            }
+        }
+        Ok(total)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn break_rtl_run(
+    text: &str,
+    paragraph: TextRange,
+    glyphs: &[ShapedGlyph],
+    has_spacing: bool,
+    spacing: TextSpacing,
+    breaker: &mut LineBreaker<'_, '_, '_, '_>,
+) -> Result<(), LayoutError> {
+    let mut i = glyphs.len();
+    while i > 0 {
+        i -= 1;
+        let cluster = glyphs[i].cluster;
+        let mut advance = glyphs[i].advance.x;
+        while i > 0 && glyphs[i - 1].cluster == cluster {
+            i -= 1;
+            advance = advance
+                .checked_add(glyphs[i].advance.x)
+                .ok_or(LayoutError::CoordinateOverflow)?;
+        }
+        if has_spacing {
+            advance = advance
+                .checked_add(spacing_after(text, cluster, paragraph, spacing)?)
+                .ok_or(LayoutError::CoordinateOverflow)?;
+        }
+        breaker.add_cluster(cluster, advance)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -1349,66 +2070,6 @@ pub(crate) struct BreakConfig<'a> {
     pub(crate) breaks: Option<&'a dyn LineBreakProvider>,
     pub(crate) widths: Option<&'a dyn LineWidthProvider>,
     pub(crate) max_lines: usize,
-}
-
-impl<'a> BreakConfig<'a> {
-    #[cfg(test)]
-    const fn new(max_width: i32, mode: WrapMode, spacing: TextSpacing) -> Self {
-        Self {
-            max_width,
-            mode,
-            spacing,
-            tab_stops: TabStops::None,
-            breaks: None,
-            widths: None,
-            max_lines: usize::MAX,
-        }
-    }
-
-    #[cfg(test)]
-    const fn with_breaks(mut self, breaks: &'a dyn LineBreakProvider) -> Self {
-        self.breaks = Some(breaks);
-        self
-    }
-}
-
-struct LogicalGlyphs<'a> {
-    shaped: &'a ShapedText<'a>,
-    run: usize,
-    glyph: usize,
-}
-
-impl<'a> LogicalGlyphs<'a> {
-    fn new(shaped: &'a ShapedText<'a>) -> Self {
-        Self {
-            shaped,
-            run: 0,
-            glyph: 0,
-        }
-    }
-}
-
-impl<'a> Iterator for LogicalGlyphs<'a> {
-    type Item = &'a ShapedGlyph;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let run = self.shaped.runs.get(self.run)?;
-            let start = run.glyphs.start as usize;
-            let end = run.glyphs.end as usize;
-            if self.glyph < end.saturating_sub(start) {
-                let index = if run.bidi_level & 1 == 0 {
-                    start + self.glyph
-                } else {
-                    end - self.glyph - 1
-                };
-                self.glyph += 1;
-                return self.shaped.glyphs.get(index);
-            }
-            self.run += 1;
-            self.glyph = 0;
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1426,16 +2087,6 @@ impl BrokenLine {
             end: LineEnd::Paragraph,
         }
     }
-
-    #[cfg(test)]
-    const fn text(self) -> TextRange {
-        self.text
-    }
-
-    #[cfg(test)]
-    const fn advance(self) -> i32 {
-        self.advance
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1452,13 +2103,6 @@ pub(crate) struct BrokenLines<'shaped, 'output> {
     truncated: bool,
 }
 
-impl BrokenLines<'_, '_> {
-    #[cfg(test)]
-    const fn lines(&self) -> &[BrokenLine] {
-        self.lines
-    }
-}
-
 struct LineBreaker<'shaped, 'glyphs, 'text, 'output> {
     shaped: &'shaped ShapedText<'glyphs>,
     text: &'text str,
@@ -1466,11 +2110,14 @@ struct LineBreaker<'shaped, 'glyphs, 'text, 'output> {
     max_width: i32,
     mode: WrapMode,
     tab_stops: TabStops,
+    all_safe_mono: bool,
     breaks: Peekable<LineBreaks<'text>>,
     provider: Option<&'text dyn LineBreakProvider>,
     widths: Option<&'text dyn LineWidthProvider>,
     max_lines: usize,
     line: usize,
+    line_width_cache: Option<i32>,
+    last_break_offset: u32,
     writer: LineWriter<'output>,
     line_start: u32,
     width: i32,
@@ -1482,10 +2129,20 @@ impl<'shaped, 'glyphs, 'text, 'output> LineBreaker<'shaped, 'glyphs, 'text, 'out
     fn new(
         shaped: &'shaped ShapedText<'glyphs>,
         text: &'text str,
-        config: BreakConfig<'text>,
+        config: &BreakConfig<'text>,
+        all_safe_mono: bool,
         breaks: Peekable<LineBreaks<'text>>,
         output: &'output mut [BrokenLine],
     ) -> Self {
+        let line_width_cache = if config.widths.is_none() {
+            Some(if config.max_lines == 0 {
+                i32::MAX
+            } else {
+                config.max_width
+            })
+        } else {
+            None
+        };
         Self {
             shaped,
             text,
@@ -1493,11 +2150,14 @@ impl<'shaped, 'glyphs, 'text, 'output> LineBreaker<'shaped, 'glyphs, 'text, 'out
             max_width: config.max_width,
             mode: config.mode,
             tab_stops: config.tab_stops,
+            all_safe_mono,
             breaks,
             provider: config.breaks,
             widths: config.widths,
             max_lines: config.max_lines,
             line: 0,
+            line_width_cache,
+            last_break_offset: shaped.text.start,
             writer: LineWriter::new(output),
             line_start: shaped.text.start,
             width: 0,
@@ -1506,18 +2166,25 @@ impl<'shaped, 'glyphs, 'text, 'output> LineBreaker<'shaped, 'glyphs, 'text, 'out
         }
     }
 
+    #[inline]
+    fn is_safe_boundary(&self, offset: u32) -> bool {
+        self.all_safe_mono || self.shaped.is_safe_break(offset)
+    }
+
     fn add_cluster(&mut self, cluster: TextRange, advance: i32) -> Result<(), LayoutError> {
         if self.line >= self.max_lines {
             self.truncated = true;
             return Ok(());
         }
-        self.take_breaks_through(cluster.start)?;
-        if self.line >= self.max_lines {
-            self.truncated = true;
-            return Ok(());
+        if cluster.start > self.last_break_offset {
+            self.take_breaks_through(cluster.start, None)?;
+            if self.line >= self.max_lines {
+                self.truncated = true;
+                return Ok(());
+            }
         }
         let width_before = self.width;
-        let is_tab = is_tab_cluster(self.text, cluster);
+        let is_tab = self.tab_stops != TabStops::None && is_tab_cluster(self.text, cluster);
         let effective_advance = if is_tab {
             tab_advance_i32(self.tab_stops, width_before)?.unwrap_or(advance)
         } else {
@@ -1542,11 +2209,11 @@ impl<'shaped, 'glyphs, 'text, 'output> LineBreaker<'shaped, 'glyphs, 'text, 'out
                         self.emit(offset, width, LineEnd::Wrap)?;
                     } else if width_before > 0
                         && cluster.start > self.line_start
-                        && self.shaped.is_safe_break(cluster.start)
+                        && self.is_safe_boundary(cluster.start)
                     {
                         self.emit(cluster.start, width_before, LineEnd::Wrap)?;
                     } else if self.line_start == cluster.start
-                        && self.shaped.is_safe_break(cluster.end)
+                        && self.is_safe_boundary(cluster.end)
                         && hard_break_len(
                             &self.text[cluster.end as usize..self.paragraph.end as usize],
                         ) == 0
@@ -1573,7 +2240,9 @@ impl<'shaped, 'glyphs, 'text, 'output> LineBreaker<'shaped, 'glyphs, 'text, 'out
                 }
             }
         }
-        self.take_breaks_through(cluster.end)?;
+        if cluster.end > self.last_break_offset {
+            self.take_breaks_through(cluster.end, Some(cluster))?;
+        }
         self.take_provider_break(cluster.end)
     }
 
@@ -1584,7 +2253,7 @@ impl<'shaped, 'glyphs, 'text, 'output> LineBreaker<'shaped, 'glyphs, 'text, 'out
         let Some(provider) = self.provider else {
             return Ok(());
         };
-        if offset <= self.line_start || !self.shaped.is_safe_break(offset) {
+        if offset <= self.line_start || !self.is_safe_boundary(offset) {
             return Ok(());
         }
         match provider.break_at(self.text, offset as usize) {
@@ -1594,18 +2263,35 @@ impl<'shaped, 'glyphs, 'text, 'output> LineBreaker<'shaped, 'glyphs, 'text, 'out
         }
     }
 
-    fn take_breaks_through(&mut self, offset: u32) -> Result<(), LayoutError> {
+    fn take_breaks_through(
+        &mut self,
+        offset: u32,
+        inside_cluster: Option<TextRange>,
+    ) -> Result<(), LayoutError> {
         while self
             .breaks
             .peek()
             .is_some_and(|next| self.paragraph.start as usize + next.offset <= offset as usize)
         {
-            let next = self.breaks.next().unwrap();
+            let Some(next) = self.breaks.next() else {
+                break;
+            };
             let global = self.paragraph.start + next.offset as u32;
             if self.line >= self.max_lines {
                 continue;
             }
-            if global <= self.line_start || !self.shaped.is_safe_break(global) {
+            if global <= self.line_start {
+                continue;
+            }
+            let safe = if self.all_safe_mono {
+                match inside_cluster {
+                    Some(cluster) => !(cluster.start < global && global < cluster.end),
+                    None => true,
+                }
+            } else {
+                self.shaped.is_safe_break(global)
+            };
+            if !safe {
                 continue;
             }
             match next.kind {
@@ -1619,6 +2305,9 @@ impl<'shaped, 'glyphs, 'text, 'output> LineBreaker<'shaped, 'glyphs, 'text, 'out
                 }
                 LineBreakKind::Allowed => self.take_allowed_break(global)?,
             }
+        }
+        if offset > self.last_break_offset {
+            self.last_break_offset = offset;
         }
         Ok(())
     }
@@ -1654,24 +2343,41 @@ impl<'shaped, 'glyphs, 'text, 'output> LineBreaker<'shaped, 'glyphs, 'text, 'out
             .line
             .checked_add(1)
             .ok_or(LayoutError::CoordinateOverflow)?;
+        if self.widths.is_some() || self.line >= self.max_lines {
+            self.line_width_cache = None;
+        }
         Ok(())
     }
 
-    fn line_width(&self) -> Result<i32, LayoutError> {
-        if self.line >= self.max_lines {
-            return Ok(i32::MAX);
+    #[inline]
+    fn line_width(&mut self) -> Result<i32, LayoutError> {
+        if let Some(width) = self.line_width_cache {
+            return Ok(width);
         }
-        let Some(widths) = self.widths else {
-            return Ok(self.max_width);
+        self.load_line_width()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn load_line_width(&mut self) -> Result<i32, LayoutError> {
+        let width = if self.line >= self.max_lines {
+            i32::MAX
+        } else if let Some(widths) = self.widths {
+            let width = widths
+                .width(self.line)
+                .ok_or(LayoutError::MissingLineWidth { line: self.line })?;
+            i32::try_from(width).map_err(|_| LayoutError::InvalidWidth)?
+        } else {
+            self.max_width
         };
-        let width = widths
-            .width(self.line)
-            .ok_or(LayoutError::MissingLineWidth { line: self.line })?;
-        i32::try_from(width).map_err(|_| LayoutError::InvalidWidth)
+        self.line_width_cache = Some(width);
+        Ok(width)
     }
 
     fn finish(mut self) -> Result<BrokenLines<'shaped, 'output>, LayoutError> {
-        self.take_breaks_through(self.paragraph.end)?;
+        if self.paragraph.end > self.last_break_offset {
+            self.take_breaks_through(self.paragraph.end, None)?;
+        }
         if self.line_start < self.paragraph.end && self.line < self.max_lines {
             self.emit(self.paragraph.end, self.width, LineEnd::Paragraph)?;
         } else if self.line_start < self.paragraph.end {
@@ -1854,74 +2560,102 @@ impl<const RUNS: usize, const GLYPHS: usize, const LINES: usize, const CARETS: u
         Self::EMPTY
     }
 
-    // Keeps fixed storage and pipeline temporaries in separate embedded stack frames.
-    #[inline(never)]
+    // Forwards to a single non-generic helper so distinct const-generic scratch sizes share code.
+    #[inline]
     pub(crate) fn layout<'scratch>(
         &'scratch mut self,
         flow: &crate::TextFlow<'_>,
         typefaces: &[&dyn Typeface],
     ) -> Result<ParagraphLayout<'scratch>, LayoutError> {
-        let max_width = i32::try_from(flow.max_width).map_err(|_| LayoutError::InvalidWidth)?;
-        let width = flow
-            .width
-            .map(i32::try_from)
-            .transpose()
-            .map_err(|_| LayoutError::InvalidWidth)?;
-        let line_height =
-            i32::try_from(flow.line_height).map_err(|_| LayoutError::InvalidLineHeight)?;
-        let line_spacing =
-            i32::try_from(flow.line_spacing).map_err(|_| LayoutError::InvalidLineHeight)?;
-        let line_advance = line_height
-            .checked_add(line_spacing)
-            .ok_or(LayoutError::CoordinateOverflow)?;
-        let bidi = BidiText::resolve(
-            flow.text,
-            0..flow.text.len(),
-            flow.base_direction,
-            &mut self.bidi,
-        )?;
-        let direction = bidi.direction();
-        let logical = LogicalRuns::resolve(flow.text, &bidi, typefaces, &mut self.logical)?;
-        let shaped = logical.shape_into(
-            flow.text,
+        layout_with_slices(
+            flow,
             typefaces,
-            flow.features,
-            &mut self.initial_glyphs,
-            &mut self.initial_runs,
-        )?;
-        let spacing = TextSpacing {
-            letter: flow.letter_spacing,
-            word: flow.word_spacing,
-        };
-        let broken = shaped.break_into_with_provider(
-            flow.text,
-            BreakConfig {
-                max_width,
-                mode: flow.wrap,
-                spacing,
-                tab_stops: flow.tab_stops,
-                breaks: flow.line_break_provider,
-                widths: flow.line_width_provider,
-                max_lines: flow.max_lines,
+            ScratchSlices {
+                bidi: &mut self.bidi,
+                logical: &mut self.logical,
+                initial_glyphs: &mut self.initial_glyphs,
+                initial_runs: &mut self.initial_runs,
+                broken: &mut self.broken,
+                output: LayoutBuffers::new(
+                    &mut self.scratch,
+                    &mut self.glyphs,
+                    &mut self.runs,
+                    &mut self.lines,
+                    &mut self.carets,
+                ),
             },
-            &mut self.broken,
-        )?;
-        let options = flow.layout_options(line_advance, direction, width);
-        logical.layout_into(
-            flow.text,
-            typefaces,
-            flow.features,
-            &broken,
-            ParagraphConfig::new(options, flow.line_width_provider),
-            LayoutBuffers::new(
-                &mut self.scratch,
-                &mut self.glyphs,
-                &mut self.runs,
-                &mut self.lines,
-                &mut self.carets,
-            ),
         )
     }
+}
+
+struct ScratchSlices<'a> {
+    bidi: &'a mut [BidiRun],
+    logical: &'a mut [LogicalRun],
+    initial_glyphs: &'a mut [ShapedGlyph],
+    initial_runs: &'a mut [GlyphRun],
+    broken: &'a mut [BrokenLine],
+    output: LayoutBuffers<'a>,
+}
+
+// Keeps fixed storage and pipeline temporaries in separate embedded stack frames.
+#[inline(never)]
+fn layout_with_slices<'scratch>(
+    flow: &crate::TextFlow<'_>,
+    typefaces: &[&dyn Typeface],
+    slices: ScratchSlices<'scratch>,
+) -> Result<ParagraphLayout<'scratch>, LayoutError> {
+    let max_width = i32::try_from(flow.max_width).map_err(|_| LayoutError::InvalidWidth)?;
+    let width = flow
+        .width
+        .map(i32::try_from)
+        .transpose()
+        .map_err(|_| LayoutError::InvalidWidth)?;
+    let line_height =
+        i32::try_from(flow.line_height).map_err(|_| LayoutError::InvalidLineHeight)?;
+    let line_spacing =
+        i32::try_from(flow.line_spacing).map_err(|_| LayoutError::InvalidLineHeight)?;
+    let line_advance = line_height
+        .checked_add(line_spacing)
+        .ok_or(LayoutError::CoordinateOverflow)?;
+    let bidi = BidiText::resolve(
+        flow.text,
+        0..flow.text.len(),
+        flow.base_direction,
+        slices.bidi,
+    )?;
+    let direction = bidi.direction();
+    let logical = LogicalRuns::resolve(flow.text, &bidi, typefaces, slices.logical)?;
+    let shaped = logical.shape_into(
+        flow.text,
+        typefaces,
+        flow.features,
+        slices.initial_glyphs,
+        slices.initial_runs,
+    )?;
+    let spacing = TextSpacing {
+        letter: flow.letter_spacing,
+        word: flow.word_spacing,
+    };
+    let break_config = BreakConfig {
+        max_width,
+        mode: flow.wrap,
+        spacing,
+        tab_stops: flow.tab_stops,
+        breaks: flow.line_break_provider,
+        widths: flow.line_width_provider,
+        max_lines: flow.max_lines,
+    };
+    let broken = shaped.break_into_with_provider(flow.text, &break_config, slices.broken)?;
+    let options = flow.layout_options(line_advance, direction, width);
+    let paragraph_config = ParagraphConfig::new(options, flow.line_width_provider);
+    logical.layout_into(
+        flow.text,
+        typefaces,
+        flow.features,
+        &broken,
+        &paragraph_config,
+        slices.output,
+    )
 }
 
 impl<const RUNS: usize, const GLYPHS: usize, const LINES: usize, const CARETS: usize> Default
@@ -1958,16 +2692,21 @@ impl<'a> LayoutBuffers<'a> {
     }
 }
 
+const NO_LOGICAL_RUN: u16 = u16::MAX;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VisualRun {
     text: TextRange,
     glyphs: TextRange,
     font_id: FontId,
     typeface_index: u16,
+    logical_run_index: u16,
     script: Script,
     bidi_level: u8,
     synthetic: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<VisualRun>() <= 32);
 
 impl VisualRun {
     pub const fn empty() -> Self {
@@ -1976,6 +2715,7 @@ impl VisualRun {
             glyphs: TextRange::new(0, 0),
             font_id: FontId::new(0),
             typeface_index: 0,
+            logical_run_index: NO_LOGICAL_RUN,
             script: Script::Common,
             bidi_level: 0,
             synthetic: false,
@@ -2108,45 +2848,325 @@ impl<'a> ParagraphLayout<'a> {
     }
 }
 
+#[inline]
 fn valid_range(range: TextRange, len: usize) -> bool {
-    range.start <= range.end && range.end as usize <= len
+    layout_math::valid_range_bounds(range.start, range.end, len)
 }
 
+#[inline]
 fn intersection(left: TextRange, right: TextRange) -> Option<TextRange> {
-    let start = left.start.max(right.start);
-    let end = left.end.min(right.end);
-    (start < end).then_some(TextRange::new(start, end))
+    layout_math::intersect_range_bounds(left.start, left.end, right.start, right.end)
+        .map(|(start, end)| TextRange::new(start, end))
 }
 
-fn valid_shaped_output(request: &ShapeRequest<'_>, glyphs: &[ShapedGlyph]) -> bool {
-    let mut previous = None;
-    glyphs.iter().all(|glyph| {
+#[inline(never)]
+fn run_first_end_gt(runs: &[GlyphRun], offset: u32) -> usize {
+    let mut lo = 0;
+    let mut hi = runs.len();
+    while lo < hi {
+        let mid = layout_math::bsearch_mid(lo, hi);
+        if runs[mid].text.end <= offset {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+#[inline(never)]
+fn run_first_start_ge(runs: &[GlyphRun], offset: u32) -> usize {
+    let mut lo = 0;
+    let mut hi = runs.len();
+    while lo < hi {
+        let mid = layout_math::bsearch_mid(lo, hi);
+        if runs[mid].text.start < offset {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+#[inline(never)]
+fn glyph_ltr_start_ge(glyphs: &[ShapedGlyph], target: u32) -> usize {
+    let mut lo = 0;
+    let mut hi = glyphs.len();
+    while lo < hi {
+        let mid = layout_math::bsearch_mid(lo, hi);
+        if glyphs[mid].cluster.start < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+#[inline(never)]
+fn glyph_ltr_end_ge(glyphs: &[ShapedGlyph], target: u32) -> usize {
+    let mut lo = 0;
+    let mut hi = glyphs.len();
+    while lo < hi {
+        let mid = layout_math::bsearch_mid(lo, hi);
+        if glyphs[mid].cluster.end < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+#[cold]
+#[inline(never)]
+fn glyph_rtl_start_lt(glyphs: &[ShapedGlyph], target: u32) -> usize {
+    let mut lo = 0;
+    let mut hi = glyphs.len();
+    while lo < hi {
+        let mid = layout_math::bsearch_mid(lo, hi);
+        if glyphs[mid].cluster.start >= target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+#[cold]
+#[inline(never)]
+fn glyph_rtl_end_lt(glyphs: &[ShapedGlyph], target: u32) -> usize {
+    let mut lo = 0;
+    let mut hi = glyphs.len();
+    while lo < hi {
+        let mid = layout_math::bsearch_mid(lo, hi);
+        if glyphs[mid].cluster.end >= target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn features_disable_kerning_for_range(features: &[FontFeature], run: TextRange) -> bool {
+    let mut disabled = false;
+    for feature in features {
+        if feature.tag != *b"kern" {
+            return false;
+        }
+        if feature.value == 0 {
+            if feature.range.start <= run.start && run.end <= feature.range.end {
+                disabled = true;
+            }
+        } else {
+            disabled = false;
+        }
+    }
+    disabled
+}
+
+fn reuse_initial_glyphs<'a>(
+    shaped: &'a ShapedText<'a>,
+    visual: &VisualRun,
+    typeface: &dyn Typeface,
+    features: &[FontFeature],
+) -> Option<&'a [ShapedGlyph]> {
+    if visual.synthetic || typeface.supports_complex_shaping() {
+        return None;
+    }
+    let initial_run = if visual.logical_run_index != NO_LOGICAL_RUN {
+        shaped.runs.get(visual.logical_run_index as usize)?
+    } else {
+        let run_idx = run_first_end_gt(shaped.runs, visual.text.start);
+        shaped.runs.get(run_idx)?
+    };
+    if initial_run.text.start > visual.text.start
+        || visual.text.end > initial_run.text.end
+        || initial_run.typeface_index != visual.typeface_index
+        || initial_run.bidi_level != visual.bidi_level
+    {
+        return None;
+    }
+    let glyphs = &shaped.glyphs[initial_run.glyphs.start as usize..initial_run.glyphs.end as usize];
+    if visual.text == initial_run.text {
+        return Some(glyphs);
+    }
+    if !initial_run.is_disjoint_monotonic() || !initial_run.all_safe() {
+        return None;
+    }
+    if typeface.has_kerning() && !features_disable_kerning_for_range(features, initial_run.text) {
+        return None;
+    }
+    if visual.bidi_level & 1 == 0 {
+        let sub_start = glyph_ltr_start_ge(glyphs, visual.text.start);
+        let sub_end = glyph_ltr_start_ge(glyphs, visual.text.end);
+        if sub_start > 0 && glyphs[sub_start - 1].cluster.end > visual.text.start {
+            return None;
+        }
+        if sub_start < sub_end && glyphs[sub_end - 1].cluster.end > visual.text.end {
+            return None;
+        }
+        Some(&glyphs[sub_start..sub_end])
+    } else {
+        reuse_subslice_rtl(glyphs, visual.text)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn reuse_subslice_rtl(glyphs: &[ShapedGlyph], visual_text: TextRange) -> Option<&[ShapedGlyph]> {
+    let sub_start = glyph_rtl_start_lt(glyphs, visual_text.end);
+    let sub_end = glyph_rtl_start_lt(glyphs, visual_text.start);
+    if sub_start < sub_end && glyphs[sub_start].cluster.end > visual_text.end {
+        return None;
+    }
+    if sub_end < glyphs.len() && glyphs[sub_end].cluster.end > visual_text.start {
+        return None;
+    }
+    Some(&glyphs[sub_start..sub_end])
+}
+
+fn validate_shaped_output(request: &ShapeRequest<'_>, glyphs: &[ShapedGlyph]) -> Option<u8> {
+    if glyphs.is_empty() {
+        return Some(GLYPH_RUN_ALL_SAFE | GLYPH_RUN_DISJOINT_MONOTONIC);
+    }
+    let is_ascii = request
+        .text
+        .get(request.range.clone())
+        .is_some_and(str::is_ascii);
+    if request.direction == crate::bidi::Direction::RightToLeft {
+        return validate_shaped_output_rtl(request, glyphs, is_ascii);
+    }
+    let mut prev_start = 0u32;
+    let mut prev_end = 0u32;
+    let mut has_prev = false;
+    let mut all_safe = true;
+    let mut disjoint_monotonic = true;
+    for glyph in glyphs {
         let start = glyph.cluster.start as usize;
         let end = glyph.cluster.end as usize;
-        let ordered = match (request.direction, previous) {
-            (_, None) => true,
-            (crate::bidi::Direction::LeftToRight, Some(previous)) => {
-                glyph.cluster.start >= previous
+        if start >= end || start < request.range.start || end > request.range.end {
+            return None;
+        }
+        if has_prev && glyph.cluster.start == prev_end {
+            if !is_ascii && !request.text.is_char_boundary(end) {
+                return None;
             }
-            (crate::bidi::Direction::RightToLeft, Some(previous)) => {
-                glyph.cluster.start <= previous
+        } else {
+            if !is_ascii
+                && (!(has_prev && glyph.cluster.start == prev_start)
+                    && !request.text.is_char_boundary(start)
+                    || !request.text.is_char_boundary(end))
+            {
+                return None;
             }
-        };
-        previous = Some(glyph.cluster.start);
-        start < end
-            && start >= request.range.start
-            && end <= request.range.end
-            && request.text.is_char_boundary(start)
-            && request.text.is_char_boundary(end)
-            && ordered
-    })
+            if has_prev {
+                if glyph.cluster.start < prev_start {
+                    return None;
+                }
+                if (glyph.cluster.start != prev_start || glyph.cluster.end != prev_end)
+                    && glyph.cluster.start < prev_end
+                {
+                    disjoint_monotonic = false;
+                }
+            }
+        }
+        if glyph.unsafe_to_break() {
+            all_safe = false;
+        }
+        prev_start = glyph.cluster.start;
+        prev_end = glyph.cluster.end;
+        has_prev = true;
+    }
+    let mut flags = 0u8;
+    if all_safe {
+        flags |= GLYPH_RUN_ALL_SAFE;
+    }
+    if disjoint_monotonic {
+        flags |= GLYPH_RUN_DISJOINT_MONOTONIC;
+    }
+    Some(flags)
 }
 
+#[cold]
+#[inline(never)]
+fn validate_shaped_output_rtl(
+    request: &ShapeRequest<'_>,
+    glyphs: &[ShapedGlyph],
+    is_ascii: bool,
+) -> Option<u8> {
+    let mut prev_start = 0u32;
+    let mut prev_end = 0u32;
+    let mut has_prev = false;
+    let mut all_safe = true;
+    let mut disjoint_monotonic = true;
+    for glyph in glyphs {
+        let start = glyph.cluster.start as usize;
+        let end = glyph.cluster.end as usize;
+        if start >= end || start < request.range.start || end > request.range.end {
+            return None;
+        }
+        if has_prev && glyph.cluster.end == prev_start {
+            if !is_ascii && !request.text.is_char_boundary(start) {
+                return None;
+            }
+        } else {
+            if !is_ascii
+                && (!request.text.is_char_boundary(start)
+                    || !(has_prev && glyph.cluster.end == prev_end)
+                        && !request.text.is_char_boundary(end))
+            {
+                return None;
+            }
+            if has_prev {
+                if glyph.cluster.start > prev_start {
+                    return None;
+                }
+                if (glyph.cluster.start != prev_start || glyph.cluster.end != prev_end)
+                    && glyph.cluster.end > prev_start
+                {
+                    disjoint_monotonic = false;
+                }
+            }
+        }
+        if glyph.unsafe_to_break() {
+            all_safe = false;
+        }
+        prev_start = glyph.cluster.start;
+        prev_end = glyph.cluster.end;
+        has_prev = true;
+    }
+    let mut flags = 0u8;
+    if all_safe {
+        flags |= GLYPH_RUN_ALL_SAFE;
+    }
+    if disjoint_monotonic {
+        flags |= GLYPH_RUN_DISJOINT_MONOTONIC;
+    }
+    Some(flags)
+}
+
+#[inline]
 fn reorder_visual_runs(runs: &mut [VisualRun]) {
+    if runs.len() > 1
+        && runs
+            .iter()
+            .any(|run| crate::bidi_math::is_rtl_level(run.bidi_level))
+    {
+        reorder_visual_runs_bidi(runs);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn reorder_visual_runs_bidi(runs: &mut [VisualRun]) {
     let max_level = runs.iter().map(|run| run.bidi_level).max().unwrap_or(0);
     let min_odd = runs
         .iter()
-        .filter(|run| run.bidi_level & 1 == 1)
+        .filter(|run| crate::bidi_math::is_rtl_level(run.bidi_level))
         .map(|run| run.bidi_level)
         .min();
     let Some(min_odd) = min_odd else {
@@ -2192,1137 +3212,5 @@ fn caret_error(error: PositionError, current: usize) -> LayoutError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bidi::{BaseDirection, BidiRun};
-    use crate::shaping::{FlowPoint, FontId, FontMetrics, GlyphId, GlyphSource, SimpleTypeface};
-    use std::prelude::v1::*;
-
-    struct Source {
-        key: u64,
-        ascii: bool,
-    }
-
-    #[test]
-    fn borrowed_paragraph_rejects_ranges_outside_cached_slices() {
-        let mut line = LayoutLine::empty();
-        line.glyphs = TextRange::new(0, 1);
-        assert!(matches!(
-            ParagraphLayout::from_slices(&[line], &[], &[], &[]),
-            Err(LayoutError::InvalidRun)
-        ));
-    }
-
-    #[test]
-    fn borrowed_paragraph_accepts_valid_empty_ranges() {
-        let lines = [LayoutLine::empty()];
-        let layout = ParagraphLayout::from_slices(&lines, &[], &[], &[]).unwrap();
-        assert_eq!(layout.lines(), &lines);
-    }
-
-    impl GlyphSource for Source {
-        fn id(&self) -> FontId {
-            FontId::new(self.key)
-        }
-
-        fn metrics(&self) -> Result<FontMetrics, FontAccessError> {
-            Ok(FontMetrics::default())
-        }
-
-        fn glyph_for(&self, character: char) -> Result<Option<GlyphId>, FontAccessError> {
-            let covered = character.is_ascii() == self.ascii;
-            Ok(covered.then_some(GlyphId::new(character as u16)))
-        }
-
-        fn glyph_advance(&self, _glyph: GlyphId) -> Result<FlowPoint, FontAccessError> {
-            Ok(FlowPoint { x: 1, y: 0 })
-        }
-    }
-
-    #[test]
-    fn fixed_scratch_runs_the_complete_pipeline() {
-        let font = SimpleTypeface::new(&Source {
-            key: 7,
-            ascii: true,
-        });
-        let typefaces: [&dyn Typeface; 1] = [&font];
-        let mut scratch = LayoutScratch::<2, 4, 2, 8>::new();
-
-        let layout = crate::TextFlow::new("abc", 1)
-            .without_width()
-            .with_line_height(12)
-            .with_wrap(WrapMode::NoWrap)
-            .with_alignment(Alignment::Center)
-            .with_overflow(Overflow::Ellipsis)
-            .layout_with_scratch(&typefaces, &mut scratch)
-            .unwrap();
-
-        assert_eq!(layout.lines().len(), 1);
-        assert_eq!(layout.lines()[0].origin().x, 0);
-        assert_eq!(layout.runs().len(), 1);
-        assert_eq!(layout.glyphs().len(), 3);
-        assert_eq!(layout.carets().len(), 4);
-    }
-
-    #[test]
-    fn line_widths_control_each_break_independently() {
-        let font = SimpleTypeface::new(&Source {
-            key: 7,
-            ascii: true,
-        });
-        let typefaces: [&dyn Typeface; 1] = [&font];
-        let widths = [3, 1, 2];
-        let mut scratch = LayoutScratch::<8, 16, 8, 32>::new();
-
-        let layout = crate::TextFlow::new("abcdef", 99)
-            .with_line_widths(&widths)
-            .with_wrap(WrapMode::Grapheme)
-            .layout_with_scratch(&typefaces, &mut scratch)
-            .unwrap();
-
-        assert_eq!(layout.lines().len(), 3);
-        assert_eq!(layout.lines()[0].advance(), 3);
-        assert_eq!(layout.lines()[1].advance(), 1);
-        assert_eq!(layout.lines()[2].advance(), 2);
-    }
-
-    #[test]
-    fn alignment_uses_the_width_of_its_line() {
-        let font = SimpleTypeface::new(&Source {
-            key: 7,
-            ascii: true,
-        });
-        let typefaces: [&dyn Typeface; 1] = [&font];
-        let widths = [4, 4];
-        let mut scratch = LayoutScratch::<8, 16, 8, 32>::new();
-
-        let layout = crate::TextFlow::new("abcdef", 99)
-            .with_line_widths(&widths)
-            .with_wrap(WrapMode::Grapheme)
-            .with_alignment(Alignment::Center)
-            .layout_with_scratch(&typefaces, &mut scratch)
-            .unwrap();
-
-        assert_eq!(layout.lines().len(), 2);
-        assert_eq!(layout.lines()[0].origin().x, 0);
-        assert_eq!(layout.lines()[1].origin().x, 1);
-    }
-
-    #[test]
-    fn missing_line_width_is_reported() {
-        let font = SimpleTypeface::new(&Source {
-            key: 7,
-            ascii: true,
-        });
-        let typefaces: [&dyn Typeface; 1] = [&font];
-        let widths = [2];
-        let mut scratch = LayoutScratch::<8, 16, 8, 32>::new();
-
-        let result = crate::TextFlow::new("abc", 99)
-            .with_line_widths(&widths)
-            .with_wrap(WrapMode::Grapheme)
-            .layout_with_scratch(&typefaces, &mut scratch);
-
-        assert!(matches!(
-            result,
-            Err(LayoutError::MissingLineWidth { line: 1 })
-        ));
-    }
-
-    #[test]
-    fn max_lines_needs_no_hidden_line_width_or_storage() {
-        let font = SimpleTypeface::new(&Source {
-            key: 7,
-            ascii: true,
-        });
-        let symbols = SimpleTypeface::new(&Source {
-            key: 8,
-            ascii: false,
-        });
-        let typefaces: [&dyn Typeface; 2] = [&font, &symbols];
-        let widths = [2];
-        let mut scratch = LayoutScratch::<8, 16, 1, 32>::new();
-
-        let layout = crate::TextFlow::new("abc", 99)
-            .with_line_widths(&widths)
-            .with_wrap(WrapMode::Grapheme)
-            .with_max_lines(1)
-            .with_overflow(Overflow::Ellipsis)
-            .layout_with_scratch(&typefaces, &mut scratch)
-            .unwrap();
-
-        assert_eq!(layout.lines().len(), 1);
-        assert_eq!(layout.glyphs().len(), 2);
-        assert_eq!(
-            layout.glyphs()[1].glyph_id(),
-            GlyphId::new('\u{2026}' as u16)
-        );
-    }
-
-    struct EdgeTypeface;
-
-    impl Typeface for EdgeTypeface {
-        fn id(&self) -> FontId {
-            FontId::new(9)
-        }
-
-        fn metrics(&self) -> Result<FontMetrics, FontAccessError> {
-            Ok(FontMetrics::default())
-        }
-
-        fn covers(&self, _grapheme: &str) -> Result<bool, FontAccessError> {
-            Ok(true)
-        }
-
-        fn shape_into(
-            &self,
-            request: &ShapeRequest<'_>,
-            output: &mut [ShapedGlyph],
-        ) -> Result<usize, ShapeError> {
-            let shaped = &request.text[request.range.clone()];
-            let required = shaped.chars().count();
-            if output.len() < required {
-                return Err(ShapeError::InsufficientCapacity { required });
-            }
-            let advance = if request.line_edges.has_start() || request.line_edges.has_end() {
-                2
-            } else {
-                1
-            };
-            for (index, (offset, character)) in shaped.char_indices().enumerate() {
-                let start = request.range.start + offset;
-                let end = start + character.len_utf8();
-                output[index] = ShapedGlyph::new(
-                    GlyphId::new(character as u16),
-                    TextRange::new(start as u32, end as u32),
-                );
-                output[index].advance.x = advance;
-            }
-            Ok(required)
-        }
-    }
-
-    struct InvalidTypeface;
-
-    impl Typeface for InvalidTypeface {
-        fn id(&self) -> FontId {
-            FontId::new(10)
-        }
-
-        fn metrics(&self) -> Result<FontMetrics, FontAccessError> {
-            Ok(FontMetrics::default())
-        }
-
-        fn covers(&self, _grapheme: &str) -> Result<bool, FontAccessError> {
-            Ok(true)
-        }
-
-        fn shape_into(
-            &self,
-            _request: &ShapeRequest<'_>,
-            output: &mut [ShapedGlyph],
-        ) -> Result<usize, ShapeError> {
-            Ok(output.len() + 1)
-        }
-    }
-
-    fn bidi_slots<const N: usize>() -> [BidiRun; N] {
-        core::array::from_fn(|_| BidiRun::empty())
-    }
-
-    #[test]
-    fn splits_runs_by_script_and_fallback_face() {
-        let text = "ab世界cd";
-        let primary = SimpleTypeface::new(&Source {
-            key: 1,
-            ascii: true,
-        });
-        let fallback = SimpleTypeface::new(&Source {
-            key: 2,
-            ascii: false,
-        });
-        let typefaces: [&dyn Typeface; 2] = [&primary, &fallback];
-        let mut bidi_output = bidi_slots::<4>();
-        let bidi =
-            BidiText::resolve(text, 0..text.len(), BaseDirection::Auto, &mut bidi_output).unwrap();
-        let mut output = [LogicalRun::empty(); 4];
-        let runs = LogicalRuns::resolve(text, &bidi, &typefaces, &mut output).unwrap();
-
-        assert_eq!(runs.runs().len(), 3);
-        assert_eq!(runs.runs()[0].typeface_index(), 0);
-        assert_eq!(runs.runs()[1].typeface_index(), 1);
-        assert_eq!(runs.runs()[1].script(), Script::Han);
-        assert_eq!(runs.runs()[2].typeface_index(), 0);
-    }
-
-    #[test]
-    fn shapes_resolved_runs_into_caller_storage() {
-        let text = "ab世界";
-        let primary = SimpleTypeface::new(&Source {
-            key: 1,
-            ascii: true,
-        });
-        let fallback = SimpleTypeface::new(&Source {
-            key: 2,
-            ascii: false,
-        });
-        let typefaces: [&dyn Typeface; 2] = [&primary, &fallback];
-        let mut bidi_output = bidi_slots::<4>();
-        let bidi =
-            BidiText::resolve(text, 0..text.len(), BaseDirection::Auto, &mut bidi_output).unwrap();
-        let mut logical_output = [LogicalRun::empty(); 4];
-        let logical = LogicalRuns::resolve(text, &bidi, &typefaces, &mut logical_output).unwrap();
-        let mut glyph_output = [ShapedGlyph::default(); 4];
-        let mut run_output = [GlyphRun::empty(); 4];
-        let shaped = logical
-            .shape_into(text, &typefaces, &[], &mut glyph_output, &mut run_output)
-            .unwrap();
-
-        assert_eq!(shaped.glyphs().len(), 4);
-        assert_eq!(shaped.runs().len(), 2);
-        assert_eq!(shaped.run(0).unwrap().font_id(), FontId::new(1));
-        assert_eq!(shaped.run(1).unwrap().font_id(), FontId::new(2));
-    }
-
-    #[test]
-    fn reports_exact_run_and_minimum_glyph_capacity() {
-        let text = "abc";
-        let primary = SimpleTypeface::new(&Source {
-            key: 1,
-            ascii: true,
-        });
-        let typefaces: [&dyn Typeface; 1] = [&primary];
-        let mut bidi_output = bidi_slots::<1>();
-        let bidi =
-            BidiText::resolve(text, 0..text.len(), BaseDirection::Auto, &mut bidi_output).unwrap();
-        let mut logical_output = [LogicalRun::empty(); 1];
-        let logical = LogicalRuns::resolve(text, &bidi, &typefaces, &mut logical_output).unwrap();
-        let mut glyph_output = [ShapedGlyph::default(); 2];
-        let mut run_output = [GlyphRun::empty(); 1];
-
-        assert_eq!(
-            logical
-                .shape_into(text, &typefaces, &[], &mut glyph_output, &mut run_output,)
-                .err()
-                .unwrap(),
-            LayoutError::InsufficientGlyphCapacity { minimum: 3 }
-        );
-    }
-
-    #[test]
-    fn run_capacity_is_exact_when_no_slots_are_available() {
-        let text = "abc";
-        let primary = SimpleTypeface::new(&Source {
-            key: 1,
-            ascii: true,
-        });
-        let typefaces: [&dyn Typeface; 1] = [&primary];
-        let mut bidi_output = bidi_slots::<1>();
-        let bidi =
-            BidiText::resolve(text, 0..text.len(), BaseDirection::Auto, &mut bidi_output).unwrap();
-        let mut output = [];
-
-        assert_eq!(
-            LogicalRuns::resolve(text, &bidi, &typefaces, &mut output)
-                .err()
-                .unwrap(),
-            LayoutError::InsufficientRunCapacity { required: 1 }
-        );
-    }
-
-    #[test]
-    fn breaks_at_the_last_allowed_width() {
-        let text = "ab cd";
-        let primary = SimpleTypeface::new(&Source {
-            key: 1,
-            ascii: true,
-        });
-        let typefaces: [&dyn Typeface; 1] = [&primary];
-        let mut bidi_output = bidi_slots::<1>();
-        let bidi =
-            BidiText::resolve(text, 0..text.len(), BaseDirection::Auto, &mut bidi_output).unwrap();
-        let mut logical_output = [LogicalRun::empty(); 1];
-        let logical = LogicalRuns::resolve(text, &bidi, &typefaces, &mut logical_output).unwrap();
-        let mut glyph_output = [ShapedGlyph::default(); 5];
-        let mut run_output = [GlyphRun::empty(); 1];
-        let shaped = logical
-            .shape_into(text, &typefaces, &[], &mut glyph_output, &mut run_output)
-            .unwrap();
-        let mut line_output = [BrokenLine::empty(); 2];
-        let lines = shaped
-            .break_into(
-                text,
-                3,
-                WrapMode::Word,
-                TextSpacing::default(),
-                &mut line_output,
-            )
-            .unwrap();
-
-        assert_eq!(lines.lines().len(), 2);
-        assert_eq!(lines.lines()[0].text(), TextRange::new(0, 3));
-        assert_eq!(lines.lines()[0].advance(), 3);
-        assert_eq!(lines.lines()[1].text(), TextRange::new(3, 5));
-        assert_eq!(lines.lines()[1].advance(), 2);
-
-        let mut no_lines = [];
-        assert_eq!(
-            shaped
-                .break_into(
-                    text,
-                    3,
-                    WrapMode::Word,
-                    TextSpacing::default(),
-                    &mut no_lines,
-                )
-                .err()
-                .unwrap(),
-            LayoutError::InsufficientLineCapacity { required: 2 }
-        );
-    }
-
-    #[test]
-    fn wrap_mode_controls_optional_breaks() {
-        let text = "ab cd";
-        let primary = SimpleTypeface::new(&Source {
-            key: 1,
-            ascii: true,
-        });
-        let typefaces: [&dyn Typeface; 1] = [&primary];
-        let mut bidi_output = bidi_slots::<1>();
-        let bidi =
-            BidiText::resolve(text, 0..text.len(), BaseDirection::Auto, &mut bidi_output).unwrap();
-        let mut logical_output = [LogicalRun::empty(); 1];
-        let logical = LogicalRuns::resolve(text, &bidi, &typefaces, &mut logical_output).unwrap();
-        let mut glyph_output = [ShapedGlyph::default(); 5];
-        let mut run_output = [GlyphRun::empty(); 1];
-        let shaped = logical
-            .shape_into(text, &typefaces, &[], &mut glyph_output, &mut run_output)
-            .unwrap();
-        let mut line_output = [BrokenLine::empty(); 2];
-
-        let word = shaped
-            .break_into(
-                text,
-                4,
-                WrapMode::Word,
-                TextSpacing::default(),
-                &mut line_output,
-            )
-            .unwrap();
-        assert_eq!(word.lines()[0].text(), TextRange::new(0, 3));
-
-        let grapheme = shaped
-            .break_into(
-                text,
-                4,
-                WrapMode::Grapheme,
-                TextSpacing::default(),
-                &mut line_output,
-            )
-            .unwrap();
-        assert_eq!(grapheme.lines()[0].text(), TextRange::new(0, 4));
-
-        let no_wrap = shaped
-            .break_into(
-                text,
-                4,
-                WrapMode::NoWrap,
-                TextSpacing::default(),
-                &mut line_output,
-            )
-            .unwrap();
-        assert_eq!(
-            no_wrap.lines(),
-            &[BrokenLine {
-                text: TextRange::new(0, 5),
-                advance: 5,
-                end: LineEnd::Paragraph,
-            }]
-        );
-    }
-
-    #[test]
-    fn spacing_changes_break_width_and_positioned_advances() {
-        let text = "ab c";
-        let primary = SimpleTypeface::new(&Source {
-            key: 1,
-            ascii: true,
-        });
-        let typefaces: [&dyn Typeface; 1] = [&primary];
-        let mut bidi_output = bidi_slots::<1>();
-        let bidi =
-            BidiText::resolve(text, 0..text.len(), BaseDirection::Auto, &mut bidi_output).unwrap();
-        let mut logical_output = [LogicalRun::empty(); 1];
-        let logical = LogicalRuns::resolve(text, &bidi, &typefaces, &mut logical_output).unwrap();
-        let mut initial_glyphs = [ShapedGlyph::default(); 4];
-        let mut initial_runs = [GlyphRun::empty(); 1];
-        let shaped = logical
-            .shape_into(
-                text,
-                &typefaces,
-                &[],
-                &mut initial_glyphs,
-                &mut initial_runs,
-            )
-            .unwrap();
-        let spacing = TextSpacing { letter: 1, word: 2 };
-        let mut broken_output = [BrokenLine::empty(); 1];
-        let broken = shaped
-            .break_into(text, 9, WrapMode::NoWrap, spacing, &mut broken_output)
-            .unwrap();
-        assert_eq!(broken.lines()[0].advance(), 9);
-
-        let mut scratch = [ShapedGlyph::default(); 4];
-        let mut glyphs = [PositionedGlyph::default(); 4];
-        let mut runs = [VisualRun::empty(); 1];
-        let mut lines = [LayoutLine::empty(); 1];
-        let mut carets = [CaretStop::default(); 5];
-        let layout = logical
-            .layout_into(
-                text,
-                &typefaces,
-                &[],
-                &broken,
-                ParagraphConfig::new(LayoutOptions::new(10).with_spacing(spacing), None),
-                LayoutBuffers::new(
-                    &mut scratch,
-                    &mut glyphs,
-                    &mut runs,
-                    &mut lines,
-                    &mut carets,
-                ),
-            )
-            .unwrap();
-
-        assert_eq!(layout.lines()[0].advance(), 9);
-        assert_eq!(layout.glyphs()[1].origin.x, 2);
-        assert_eq!(layout.glyphs()[2].origin.x, 4);
-        assert_eq!(layout.glyphs()[3].origin.x, 8);
-        assert_eq!(layout.carets().last().unwrap().position.x, 9);
-    }
-
-    #[test]
-    fn alignment_is_applied_to_glyphs_lines_and_carets() {
-        let text = "ab";
-        let primary = SimpleTypeface::new(&Source {
-            key: 1,
-            ascii: true,
-        });
-        let typefaces: [&dyn Typeface; 1] = [&primary];
-        let mut bidi_output = bidi_slots::<1>();
-        let bidi =
-            BidiText::resolve(text, 0..text.len(), BaseDirection::Auto, &mut bidi_output).unwrap();
-        let mut logical_output = [LogicalRun::empty(); 1];
-        let logical = LogicalRuns::resolve(text, &bidi, &typefaces, &mut logical_output).unwrap();
-        let mut initial_glyphs = [ShapedGlyph::default(); 2];
-        let mut initial_runs = [GlyphRun::empty(); 1];
-        let shaped = logical
-            .shape_into(
-                text,
-                &typefaces,
-                &[],
-                &mut initial_glyphs,
-                &mut initial_runs,
-            )
-            .unwrap();
-        let broken_storage = [BrokenLine {
-            text: TextRange::new(0, 2),
-            advance: 2,
-            end: LineEnd::Paragraph,
-        }];
-        let broken = BrokenLines {
-            shaped: &shaped,
-            lines: &broken_storage,
-            truncated: false,
-        };
-        let mut scratch = [ShapedGlyph::default(); 2];
-        let mut glyphs = [PositionedGlyph::default(); 2];
-        let mut runs = [VisualRun::empty(); 1];
-        let mut lines = [LayoutLine::empty(); 1];
-        let mut carets = [CaretStop::default(); 3];
-        let layout = logical
-            .layout_into(
-                text,
-                &typefaces,
-                &[],
-                &broken,
-                ParagraphConfig::new(
-                    LayoutOptions::new(10)
-                        .with_width(10)
-                        .with_alignment(Alignment::Center),
-                    None,
-                ),
-                LayoutBuffers::new(
-                    &mut scratch,
-                    &mut glyphs,
-                    &mut runs,
-                    &mut lines,
-                    &mut carets,
-                ),
-            )
-            .unwrap();
-
-        assert_eq!(layout.lines()[0].origin().x, 4);
-        assert_eq!(layout.glyphs()[0].origin.x, 4);
-        assert_eq!(layout.glyphs()[1].origin.x, 5);
-        assert_eq!(layout.carets()[0].position.x, 4);
-        assert_eq!(layout.carets().last().unwrap().position.x, 6);
-
-        let mut scratch = [ShapedGlyph::default(); 2];
-        let mut glyphs = [PositionedGlyph::default(); 2];
-        let mut runs = [VisualRun::empty(); 1];
-        let mut lines = [LayoutLine::empty(); 1];
-        let mut carets = [CaretStop::default(); 3];
-        let rtl_start = logical
-            .layout_into(
-                text,
-                &typefaces,
-                &[],
-                &broken,
-                ParagraphConfig::new(
-                    LayoutOptions::new(10)
-                        .with_width(10)
-                        .with_alignment(Alignment::Start)
-                        .with_direction(Direction::RightToLeft),
-                    None,
-                ),
-                LayoutBuffers::new(
-                    &mut scratch,
-                    &mut glyphs,
-                    &mut runs,
-                    &mut lines,
-                    &mut carets,
-                ),
-            )
-            .unwrap();
-        assert_eq!(rtl_start.lines()[0].origin().x, 8);
-        assert_eq!(rtl_start.glyphs()[0].origin.x, 8);
-    }
-
-    #[test]
-    fn overflowing_lines_preserve_directional_alignment() {
-        let ascii = SimpleTypeface::new(&Source {
-            key: 1,
-            ascii: true,
-        });
-        let non_ascii = SimpleTypeface::new(&Source {
-            key: 2,
-            ascii: false,
-        });
-        let typefaces: [&dyn Typeface; 2] = [&ascii, &non_ascii];
-        let cases = [
-            ("abcd", BaseDirection::LeftToRight, Alignment::Start, 2, 0),
-            ("abcd", BaseDirection::LeftToRight, Alignment::Center, 2, -1),
-            ("abcd", BaseDirection::LeftToRight, Alignment::End, 2, -2),
-            ("אבגד", BaseDirection::RightToLeft, Alignment::Start, 2, -2),
-            ("אבגד", BaseDirection::RightToLeft, Alignment::Center, 2, -1),
-            ("אבגד", BaseDirection::RightToLeft, Alignment::End, 2, 0),
-            (
-                "אבגד",
-                BaseDirection::RightToLeft,
-                Alignment::Justify,
-                2,
-                -2,
-            ),
-            ("אבגד", BaseDirection::RightToLeft, Alignment::Justify, 6, 2),
-        ];
-
-        for (text, direction, alignment, width, expected_x) in cases {
-            let mut scratch = LayoutScratch::<4, 8, 2, 12>::new();
-            let layout = crate::TextFlow::new(text, 16)
-                .with_width(width)
-                .with_direction(direction)
-                .with_wrap(WrapMode::NoWrap)
-                .with_alignment(alignment)
-                .layout_with_scratch(&typefaces, &mut scratch)
-                .unwrap();
-
-            assert_eq!(
-                layout.lines()[0].origin().x,
-                expected_x,
-                "{text} {alignment:?}"
-            );
-            assert_eq!(
-                layout.glyphs()[0].origin.x,
-                expected_x,
-                "{text} {alignment:?}"
-            );
-            assert_eq!(layout.carets().first().unwrap().position.x, expected_x);
-            assert_eq!(layout.carets().last().unwrap().position.x, expected_x + 4);
-            if alignment == Alignment::Start && direction == BaseDirection::RightToLeft {
-                let visible: Vec<_> = layout
-                    .glyphs()
-                    .iter()
-                    .filter(|glyph| (0..2).contains(&glyph.origin.x))
-                    .map(|glyph| glyph.cluster.start)
-                    .collect();
-                assert_eq!(visible, [2, 0]);
-            }
-        }
-    }
-
-    #[test]
-    fn rtl_justification_keeps_unexpanded_lines_at_the_start_edge() {
-        let ascii = SimpleTypeface::new(&Source {
-            key: 1,
-            ascii: true,
-        });
-        let font = SimpleTypeface::new(&Source {
-            key: 2,
-            ascii: false,
-        });
-        let typefaces: [&dyn Typeface; 2] = [&ascii, &font];
-        let mut scratch = LayoutScratch::<4, 8, 4, 12>::new();
-        let layout = crate::TextFlow::new("אב גד", 4)
-            .with_direction(BaseDirection::RightToLeft)
-            .with_wrap(WrapMode::Word)
-            .with_alignment(Alignment::Justify)
-            .layout_with_scratch(&typefaces, &mut scratch)
-            .unwrap();
-
-        assert_eq!(layout.lines().len(), 2);
-        assert_eq!(layout.lines()[0].origin().x, 1);
-        assert_eq!(layout.lines()[1].origin().x, 2);
-    }
-
-    #[test]
-    fn justification_expands_internal_spaces_on_wrapped_lines() {
-        let text = "a b ";
-        let primary = SimpleTypeface::new(&Source {
-            key: 1,
-            ascii: true,
-        });
-        let typefaces: [&dyn Typeface; 1] = [&primary];
-        let mut bidi_output = bidi_slots::<1>();
-        let bidi =
-            BidiText::resolve(text, 0..text.len(), BaseDirection::Auto, &mut bidi_output).unwrap();
-        let mut logical_output = [LogicalRun::empty(); 1];
-        let logical = LogicalRuns::resolve(text, &bidi, &typefaces, &mut logical_output).unwrap();
-        let mut initial_glyphs = [ShapedGlyph::default(); 4];
-        let mut initial_runs = [GlyphRun::empty(); 1];
-        let shaped = logical
-            .shape_into(
-                text,
-                &typefaces,
-                &[],
-                &mut initial_glyphs,
-                &mut initial_runs,
-            )
-            .unwrap();
-        let broken_storage = [BrokenLine {
-            text: TextRange::new(0, 4),
-            advance: 4,
-            end: LineEnd::Wrap,
-        }];
-        let broken = BrokenLines {
-            shaped: &shaped,
-            lines: &broken_storage,
-            truncated: false,
-        };
-        let mut scratch = [ShapedGlyph::default(); 4];
-        let mut glyphs = [PositionedGlyph::default(); 4];
-        let mut runs = [VisualRun::empty(); 1];
-        let mut lines = [LayoutLine::empty(); 1];
-        let mut carets = [CaretStop::default(); 5];
-        let layout = logical
-            .layout_into(
-                text,
-                &typefaces,
-                &[],
-                &broken,
-                ParagraphConfig::new(
-                    LayoutOptions::new(10)
-                        .with_width(8)
-                        .with_alignment(Alignment::Justify),
-                    None,
-                ),
-                LayoutBuffers::new(
-                    &mut scratch,
-                    &mut glyphs,
-                    &mut runs,
-                    &mut lines,
-                    &mut carets,
-                ),
-            )
-            .unwrap();
-
-        assert_eq!(layout.lines()[0].advance(), 8);
-        assert_eq!(layout.glyphs()[1].advance.x, 5);
-        assert_eq!(layout.glyphs()[2].origin.x, 6);
-        assert_eq!(layout.glyphs()[3].origin.x, 7);
-        assert_eq!(layout.carets()[2].position.x, 6);
-        assert_eq!(layout.carets().last().unwrap().position.x, 8);
-    }
-
-    #[test]
-    fn lets_unsafe_sequences_exceed_the_width() {
-        let text = "ab cd";
-        let mut glyphs = [ShapedGlyph::default(); 5];
-        for (index, glyph) in glyphs.iter_mut().enumerate() {
-            *glyph = ShapedGlyph::new(
-                GlyphId::new(index as u16),
-                TextRange::new(index as u32, index as u32 + 1),
-            );
-            glyph.advance.x = 1;
-        }
-        glyphs[3].set_unsafe_to_break(true);
-        let runs = [GlyphRun {
-            text: TextRange::new(0, 5),
-            glyphs: TextRange::new(0, 5),
-            font_id: FontId::new(1),
-            bidi_level: 0,
-        }];
-        let shaped = ShapedText {
-            text: TextRange::new(0, 5),
-            glyphs: &glyphs,
-            runs: &runs,
-        };
-        let mut line_output = [BrokenLine::empty(); 2];
-        let lines = shaped
-            .break_into(
-                text,
-                3,
-                WrapMode::WordOrGrapheme,
-                TextSpacing::default(),
-                &mut line_output,
-            )
-            .unwrap();
-
-        assert_eq!(lines.lines()[0].text(), TextRange::new(0, 4));
-        assert_eq!(lines.lines()[0].advance(), 4);
-        assert_eq!(lines.lines()[1].text(), TextRange::new(4, 5));
-    }
-
-    struct ThaiBreaks;
-
-    impl LineBreakProvider for ThaiBreaks {
-        fn break_at(&self, text: &str, offset: usize) -> Option<LineBreakKind> {
-            (text.get(..offset) == Some("ภาษา")).then_some(LineBreakKind::Allowed)
-        }
-    }
-
-    #[test]
-    fn continuous_thai_requires_an_explicit_break_policy() {
-        let text = "ภาษาไทย";
-        let mut glyphs = [ShapedGlyph::default(); 7];
-        for ((start, character), glyph) in text.char_indices().zip(&mut glyphs) {
-            *glyph = ShapedGlyph::new(
-                GlyphId::new(character as u16),
-                TextRange::new(start as u32, (start + character.len_utf8()) as u32),
-            );
-            glyph.advance.x = 1;
-        }
-        let runs = [GlyphRun {
-            text: TextRange::new(0, text.len() as u32),
-            glyphs: TextRange::new(0, glyphs.len() as u32),
-            font_id: FontId::new(1),
-            bidi_level: 0,
-        }];
-        let shaped = ShapedText {
-            text: TextRange::new(0, text.len() as u32),
-            glyphs: &glyphs,
-            runs: &runs,
-        };
-        let mut output = [BrokenLine::empty(); 3];
-
-        let word = shaped
-            .break_into(text, 4, WrapMode::Word, TextSpacing::default(), &mut output)
-            .unwrap();
-        assert_eq!(word.lines().len(), 1);
-        assert_eq!(word.lines()[0].text(), TextRange::new(0, text.len() as u32));
-
-        let fallback = shaped
-            .break_into(
-                text,
-                4,
-                WrapMode::WordOrGrapheme,
-                TextSpacing::default(),
-                &mut output,
-            )
-            .unwrap();
-        assert_eq!(fallback.lines().len(), 2);
-        assert_eq!(
-            fallback.lines()[0].text(),
-            TextRange::new(0, "ภาษา".len() as u32)
-        );
-
-        let provided = shaped
-            .break_into_with(
-                text,
-                4,
-                WrapMode::Word,
-                TextSpacing::default(),
-                &ThaiBreaks,
-                &mut output,
-            )
-            .unwrap();
-        assert_eq!(provided.lines().len(), 2);
-        assert_eq!(
-            provided.lines()[0].text(),
-            TextRange::new(0, "ภาษา".len() as u32)
-        );
-    }
-
-    #[test]
-    fn ellipsis_keeps_unsafe_cluster_boundaries_together() {
-        let text = "abc";
-        let mut glyphs = [ShapedGlyph::default(); 3];
-        for (index, glyph) in glyphs.iter_mut().enumerate() {
-            *glyph = ShapedGlyph::new(
-                GlyphId::new(index as u16),
-                TextRange::new(index as u32, index as u32 + 1),
-            );
-            glyph.advance.x = 1;
-        }
-        glyphs[2].set_unsafe_to_break(true);
-        let runs = [GlyphRun {
-            text: TextRange::new(0, 3),
-            glyphs: TextRange::new(0, 3),
-            font_id: FontId::new(1),
-            bidi_level: 0,
-        }];
-        let shaped = ShapedText {
-            text: TextRange::new(0, 3),
-            glyphs: &glyphs,
-            runs: &runs,
-        };
-
-        assert_eq!(
-            fit_prefix(
-                &shaped,
-                text,
-                TextRange::new(0, 3),
-                2,
-                TextSpacing::default(),
-                TabStops::None,
-            )
-            .unwrap(),
-            1
-        );
-    }
-
-    #[test]
-    fn reshapes_line_edges_into_visual_outputs() {
-        let text = "ab cd";
-        let typefaces: [&dyn Typeface; 1] = [&EdgeTypeface];
-        let mut bidi_output = bidi_slots::<1>();
-        let bidi =
-            BidiText::resolve(text, 0..text.len(), BaseDirection::Auto, &mut bidi_output).unwrap();
-        let mut logical_output = [LogicalRun::empty(); 1];
-        let logical = LogicalRuns::resolve(text, &bidi, &typefaces, &mut logical_output).unwrap();
-        let mut initial_glyphs = [ShapedGlyph::default(); 5];
-        let mut initial_runs = [GlyphRun::empty(); 1];
-        let shaped = logical
-            .shape_into(
-                text,
-                &typefaces,
-                &[],
-                &mut initial_glyphs,
-                &mut initial_runs,
-            )
-            .unwrap();
-        let mut broken_output = [BrokenLine::empty(); 2];
-        let broken = shaped
-            .break_into(
-                text,
-                3,
-                WrapMode::Word,
-                TextSpacing::default(),
-                &mut broken_output,
-            )
-            .unwrap();
-        let mut scratch = [ShapedGlyph::default(); 3];
-        let mut glyphs = [PositionedGlyph::default(); 5];
-        let mut runs = [VisualRun::empty(); 2];
-        let mut lines = [LayoutLine::empty(); 2];
-        let mut carets = [CaretStop::default(); 7];
-        let layout = logical
-            .layout_into(
-                text,
-                &typefaces,
-                &[],
-                &broken,
-                ParagraphConfig::new(
-                    LayoutOptions::new(10).with_origin(FlowPoint { x: 5, y: 7 }),
-                    None,
-                ),
-                LayoutBuffers::new(
-                    &mut scratch,
-                    &mut glyphs,
-                    &mut runs,
-                    &mut lines,
-                    &mut carets,
-                ),
-            )
-            .unwrap();
-
-        assert_eq!(layout.lines().len(), 2);
-        assert_eq!(layout.lines()[0].advance(), 6);
-        assert_eq!(layout.lines()[1].advance(), 4);
-        assert_eq!(layout.lines()[0].origin(), FlowPoint { x: 5, y: 7 });
-        assert_eq!(layout.lines()[1].origin(), FlowPoint { x: 5, y: 17 });
-        assert_eq!(layout.runs().len(), 2);
-        assert_eq!(layout.runs()[0].font_id(), FontId::new(9));
-        assert_eq!(layout.glyphs().len(), 5);
-        assert_eq!(layout.carets().len(), 7);
-    }
-
-    #[test]
-    fn ellipsis_rechecks_the_reshaped_line_width() {
-        let text = "ab cd";
-        let typefaces: [&dyn Typeface; 1] = [&EdgeTypeface];
-        let mut bidi_output = bidi_slots::<1>();
-        let bidi =
-            BidiText::resolve(text, 0..text.len(), BaseDirection::Auto, &mut bidi_output).unwrap();
-        let mut logical_output = [LogicalRun::empty(); 1];
-        let logical = LogicalRuns::resolve(text, &bidi, &typefaces, &mut logical_output).unwrap();
-        let mut initial_glyphs = [ShapedGlyph::default(); 5];
-        let mut initial_runs = [GlyphRun::empty(); 1];
-        let shaped = logical
-            .shape_into(
-                text,
-                &typefaces,
-                &[],
-                &mut initial_glyphs,
-                &mut initial_runs,
-            )
-            .unwrap();
-        let mut broken_output = [BrokenLine::empty(); 2];
-        let broken = shaped
-            .break_into(
-                text,
-                4,
-                WrapMode::Word,
-                TextSpacing::default(),
-                &mut broken_output,
-            )
-            .unwrap();
-        let mut scratch = [ShapedGlyph::default(); 5];
-        let mut glyphs = [PositionedGlyph::default(); 5];
-        let mut runs = [VisualRun::empty(); 3];
-        let mut lines = [LayoutLine::empty(); 1];
-        let mut carets = [CaretStop::default(); 6];
-        let layout = logical
-            .layout_into(
-                text,
-                &typefaces,
-                &[],
-                &broken,
-                ParagraphConfig::new(
-                    LayoutOptions::new(10)
-                        .with_width(4)
-                        .with_max_lines(1)
-                        .with_overflow(Overflow::Ellipsis),
-                    None,
-                ),
-                LayoutBuffers::new(
-                    &mut scratch,
-                    &mut glyphs,
-                    &mut runs,
-                    &mut lines,
-                    &mut carets,
-                ),
-            )
-            .unwrap();
-
-        assert_eq!(layout.lines()[0].text(), TextRange::new(0, 1));
-        assert_eq!(layout.lines()[0].advance(), 4);
-        assert_eq!(layout.glyphs()[0].glyph_id(), GlyphId::new('a' as u16));
-        assert_eq!(
-            layout.glyphs()[1].glyph_id(),
-            GlyphId::new('\u{2026}' as u16)
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_typeface_output_counts() {
-        let text = "a";
-        let typefaces: [&dyn Typeface; 1] = [&InvalidTypeface];
-        let mut bidi_output = bidi_slots::<1>();
-        let bidi =
-            BidiText::resolve(text, 0..text.len(), BaseDirection::Auto, &mut bidi_output).unwrap();
-        let mut logical_output = [LogicalRun::empty(); 1];
-        let logical = LogicalRuns::resolve(text, &bidi, &typefaces, &mut logical_output).unwrap();
-        let mut glyphs = [ShapedGlyph::default(); 1];
-        let mut runs = [GlyphRun::empty(); 1];
-
-        assert_eq!(
-            logical
-                .shape_into(text, &typefaces, &[], &mut glyphs, &mut runs)
-                .err()
-                .unwrap(),
-            LayoutError::InvalidTypefaceOutput { run: 0 }
-        );
-    }
-
-    #[test]
-    fn reorders_mixed_runs_for_rtl_lines() {
-        let text = "אבג abc";
-        let primary = SimpleTypeface::new(&Source {
-            key: 1,
-            ascii: false,
-        });
-        let fallback = SimpleTypeface::new(&Source {
-            key: 2,
-            ascii: true,
-        });
-        let typefaces: [&dyn Typeface; 2] = [&primary, &fallback];
-        let mut bidi_output = bidi_slots::<4>();
-        let bidi = BidiText::resolve(
-            text,
-            0..text.len(),
-            BaseDirection::RightToLeft,
-            &mut bidi_output,
-        )
-        .unwrap();
-        let mut logical_output = [LogicalRun::empty(); 4];
-        let logical = LogicalRuns::resolve(text, &bidi, &typefaces, &mut logical_output).unwrap();
-        let mut initial_glyphs = [ShapedGlyph::default(); 7];
-        let mut initial_runs = [GlyphRun::empty(); 4];
-        let shaped = logical
-            .shape_into(
-                text,
-                &typefaces,
-                &[],
-                &mut initial_glyphs,
-                &mut initial_runs,
-            )
-            .unwrap();
-        let mut broken_output = [BrokenLine::empty(); 1];
-        let broken = shaped
-            .break_into(
-                text,
-                100,
-                WrapMode::Word,
-                TextSpacing::default(),
-                &mut broken_output,
-            )
-            .unwrap();
-        let mut scratch = [ShapedGlyph::default(); 3];
-        let mut glyphs = [PositionedGlyph::default(); 7];
-        let mut runs = [VisualRun::empty(); 4];
-        let mut lines = [LayoutLine::empty(); 1];
-        let mut carets = [CaretStop::default(); 12];
-        let layout = logical
-            .layout_into(
-                text,
-                &typefaces,
-                &[],
-                &broken,
-                ParagraphConfig::new(LayoutOptions::new(10), None),
-                LayoutBuffers::new(
-                    &mut scratch,
-                    &mut glyphs,
-                    &mut runs,
-                    &mut lines,
-                    &mut carets,
-                ),
-            )
-            .unwrap();
-
-        let first = layout.runs()[0].text();
-        assert_eq!(&text[first.start as usize..first.end as usize], "abc");
-        assert_eq!(layout.runs()[0].bidi_level(), 2);
-    }
-}
+#[path = "../tests/unit/layout/mod.rs"]
+mod tests;

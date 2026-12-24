@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
+### Breaking Changes
+
+- Added `ShapeError::CoordinateOverflow` for checked signed 32-bit kerning accumulation in `SimpleTypeface::shape_into` (eliminating debug overflow panics / release wrapping on extreme advance + kerning pairs).
+
+### Added
+
+- `Typeface::has_kerning` and `GlyphSource::has_kerning` (defaulting to `true`) allow non-kerned and bitmap/CJK faces to bypass redundant Pass-2 line-edge reshaping safely.
+- Crate-level `#![forbid(unsafe_code)]` enforcing zero unsafe code across the entire `textflow` library.
+- Formal verification suite (`cargo xtask verify [all|verus|miri|kani]`) with zero runtime dependencies in `Cargo.toml`:
+  - **Verus** unbounded SMT proofs (`proofs/verus/`, 325 verified, 0 errors, 0 `assume`/`admit`) covering pure `no_std` math kernels in `src/{unicode,bidi,shaping,placement,layout,workspace}_math.rs`.
+  - **Kani** bounded model checking harnesses (`proofs/kani/`, 15 `--no-default-features` + 63 `--all-features` harnesses verified).
+  - **Miri** dynamic UB checks across minimal and full feature sets (`cargo +nightly miri test`).
+- Static test-layout gate (`cargo xtask test-layout`) and GitHub Actions CI/verification workflows (`.github/workflows/{ci,verify}.yml`) covering the 10-entry feature matrix, `riscv32imc-unknown-none-elf` cross-compilation, MSRV 1.85, and WASM budget checks.
+
+### Changed
+
+- Hot-path embedded performance & code-size optimizations across `unicode`, `bidi`, `shaping`, `layout`, `placement`, and `workspace`:
+  - UTF-8 lead-byte fast paths for `next_cluster_end`, `allows_wide_cluster_break`, `BidiText::resolve` (single-pass LTR fast path for ASCII, Latin-1, CJK, and fullwidth punctuation), `SimpleTypeface::shape_into`, and `LogicalRuns::resolve`.
+  - `WrapMode::NoWrap` single-line break fast path, O(1) `all_runs_safe_monotonic` break checks, zero-spacing early-out in `cluster_spacing`, Pass-2 initial-glyph reuse, `ParagraphBuilder::push_line` hot/cold split, `GlyphRun` shrink (32 B → 20 B), compact `LineBreaks` (16 B on 32-bit), and O(1) steady-state `TextWorkspace::prepare` fast-out.
+  - Replaced `u128`/`i128` software division (`__udivti3`) in `placement` with division-free restoring integer square roots + `u64`/`i64` geometry and active-segment caching in `PolylineCursor`.
+  - Upgraded `Arabic`, `Devanagari`, and cluster normalization passes in `shaping::scripts` from O(N²) to O(N) and eliminated eager `notdef_glyph()` lookups in `ScriptTypeface`.
+  - Decoupled `unicode::cluster_is_wide` from `CellWidth::of_with` and `is_ambiguous`, removing 4 remaining `.unwrap()`/`.expect()` sites from `no_std` production paths.
+- Refactored tests to strict zero-test-code `src/` architecture (`tests/unit/` mirrors + grouped `tests/textflow_{core,shaping,workspace}/main.rs` with `[[test]] required-features`).
+
+### Fixed
+
+- Fixed signed `i64` overflow in `placement::validate_unit` for extreme `(i32::MIN, i32::MIN)` tangent vectors by evaluating squared magnitude in `u64`.
+
 ## [0.3.5] - 2026-12-23
 
 ### Added
@@ -149,7 +179,10 @@
 - Optional reusable `alloc` workspace with fixed admission limits.
 - Explicit capacity, font access, and unsupported-text errors.
 
-[Unreleased]: https://github.com/W-Mai/textflow/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/W-Mai/textflow/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/W-Mai/textflow/compare/v0.3.5...v0.4.0
+[0.3.5]: https://github.com/W-Mai/textflow/compare/v0.3.4...v0.3.5
+[0.3.4]: https://github.com/W-Mai/textflow/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/W-Mai/textflow/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/W-Mai/textflow/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/W-Mai/textflow/compare/v0.3.0...v0.3.1

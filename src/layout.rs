@@ -3214,3 +3214,7 @@ fn caret_error(error: PositionError, current: usize) -> LayoutError {
 #[cfg(test)]
 #[path = "../tests/unit/layout/mod.rs"]
 mod tests;
+
+#[cfg(kani)]
+#[path = "../proofs/kani/layout.rs"]
+mod kani_proofs;

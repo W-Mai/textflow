@@ -485,3 +485,7 @@ impl ScriptProvider for Devanagari {
 #[cfg(test)]
 #[path = "../../tests/unit/shaping/scripts.rs"]
 mod tests;
+
+#[cfg(kani)]
+#[path = "../../proofs/kani/shaping/scripts.rs"]
+mod kani_proofs;

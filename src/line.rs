@@ -204,3 +204,7 @@ fn latest(left: Option<Candidate>, right: Option<Candidate>) -> Option<Candidate
 #[cfg(test)]
 #[path = "../tests/unit/line.rs"]
 mod tests;
+
+#[cfg(kani)]
+#[path = "../proofs/kani/line.rs"]
+mod kani_proofs;

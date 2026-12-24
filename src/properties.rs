@@ -283,3 +283,7 @@ pub(crate) fn is_close_punctuation(character: char) -> bool {
 #[cfg(test)]
 #[path = "../tests/unit/properties.rs"]
 mod tests;
+
+#[cfg(kani)]
+#[path = "../proofs/kani/properties.rs"]
+mod kani_proofs;

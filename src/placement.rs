@@ -723,3 +723,7 @@ fn interpolate(
 #[cfg(test)]
 #[path = "../tests/unit/placement.rs"]
 mod tests;
+
+#[cfg(kani)]
+#[path = "../proofs/kani/placement.rs"]
+mod kani_proofs;

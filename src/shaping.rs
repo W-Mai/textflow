@@ -841,3 +841,7 @@ fn kerning_enabled(features: &[FontFeature]) -> Result<bool, ShapeError> {
 #[cfg(test)]
 #[path = "../tests/unit/shaping.rs"]
 mod tests;
+
+#[cfg(kani)]
+#[path = "../proofs/kani/shaping.rs"]
+mod kani_proofs;

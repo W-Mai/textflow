@@ -1,4 +1,5 @@
 mod test_layout;
+mod verify;
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -121,6 +122,10 @@ fn main() -> Result<(), String> {
             }
             test_layout::run(&root)
         }
-        _ => Err("Usage: cargo xtask [build|serve|check|budget|test-layout]".into()),
+        "verify" => {
+            let rest: Vec<String> = args.collect();
+            verify::run(&root, &rest)
+        }
+        _ => Err("Usage: cargo xtask [build|serve|check|budget|test-layout|verify]".into()),
     }
 }

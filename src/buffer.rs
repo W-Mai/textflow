@@ -47,3 +47,7 @@ impl<'a, T> SliceWriter<'a, T> {
 #[cfg(test)]
 #[path = "../tests/unit/buffer.rs"]
 mod tests;
+
+#[cfg(kani)]
+#[path = "../proofs/kani/buffer.rs"]
+mod kani_proofs;

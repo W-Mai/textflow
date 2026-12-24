@@ -373,3 +373,7 @@ impl<'a> Iterator for TextFlow<'a> {
         Some(line)
     }
 }
+
+#[cfg(kani)]
+#[path = "../proofs/kani/lib.rs"]
+mod kani_proofs;

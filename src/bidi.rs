@@ -328,3 +328,7 @@ fn is_bidi_control(character: char) -> bool {
 #[cfg(test)]
 #[path = "../tests/unit/bidi.rs"]
 mod tests;
+
+#[cfg(kani)]
+#[path = "../proofs/kani/bidi.rs"]
+mod kani_proofs;

@@ -566,3 +566,7 @@ fn additional_bytes<T>(values: &Vec<T>, required: usize) -> Option<usize> {
 #[cfg(test)]
 #[path = "../tests/unit/workspace.rs"]
 mod tests;
+
+#[cfg(kani)]
+#[path = "../proofs/kani/workspace.rs"]
+mod kani_proofs;

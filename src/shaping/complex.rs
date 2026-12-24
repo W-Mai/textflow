@@ -316,3 +316,7 @@ impl Typeface for ScriptTypeface<'_> {
 #[cfg(test)]
 #[path = "../../tests/unit/shaping/complex.rs"]
 mod tests;
+
+#[cfg(kani)]
+#[path = "../../proofs/kani/shaping/complex.rs"]
+mod kani_proofs;

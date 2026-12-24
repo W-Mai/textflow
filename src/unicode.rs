@@ -746,3 +746,7 @@ fn allows_wide_cluster_break(previous: &str, next: &str) -> bool {
 #[cfg(test)]
 #[path = "../tests/unit/unicode.rs"]
 mod tests;
+
+#[cfg(kani)]
+#[path = "../proofs/kani/unicode.rs"]
+mod kani_proofs;

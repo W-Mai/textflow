@@ -94,7 +94,8 @@ Open `http://127.0.0.1:8137/`. The display uses a synthetic glyph source; layout
 
 ## Text layout and shaping
 
-- `#![no_std]` by default with a `core`-only runtime.
+- `#![no_std]` and `#![forbid(unsafe_code)]` by default with a `core`-only, zero-dependency runtime.
+- Formally verified core math and stateful safety invariants via Verus (unbounded SMT), Kani (bounded model checking), and Miri (`cargo xtask verify`), with zero verification dependencies in `Cargo.toml`.
 - Caller-owned buffers with explicit capacity and unsupported-text errors.
 - Format-neutral `Typeface` and `GlyphSource` interfaces for TTF, OpenType, MIRX, flash-backed assets, and application-specific font stores.
 - Stable glyph IDs, UTF-8 cluster ranges, visual bidi runs, safe line boundaries, and caret positions.
@@ -113,8 +114,8 @@ Measured with Rust 1.97.0, `esp-hal` 1.1.0, size optimization, LTO, one codegen 
 | ESP32-C3 release image | App partition | Static RAM (`.data + .bss`) |
 | --- | ---: | ---: |
 | ESP-HAL baseline | 73,536 B | 808 B |
-| Full TextFlow pipeline | 87,056 B | 824 B |
-| TextFlow delta | **13,520 B** | **16 B** |
+| Full TextFlow pipeline | 99,792 B | 824 B |
+| TextFlow delta | **26,256 B** | **16 B** |
 
 The demo's main stack frame is 2,272 B, including a 2,016 B `LayoutScratch`. Heap usage is 0 B. Run `examples/esp32c3/measure.sh` to rebuild both images and reproduce the Flash and static RAM comparison.
 
@@ -135,7 +136,7 @@ Default features are empty. The current Unicode and shaping implementation inten
 
 ## Font integration
 
-A format adapter supplies `Typeface` for complete shaping or `GlyphSource` for scalar cmap, advance, `.notdef`, and pair-kerning access, together with its parser, table cache, raster lookup, storage access, and diagnostics. The `complex-shaping` feature adds `ScriptTypeface`, `ScriptProvider`, and `ShapingData` for sharing script behavior across borrowed font formats. `script-arabic` and `script-thai` expose the allocation-free `scripts::ARABIC` and `scripts::THAI` providers.
+A format adapter supplies `Typeface` for complete shaping or `GlyphSource` for scalar cmap, advance, `.notdef`, and pair-kerning access, together with its parser, table cache, raster lookup, storage access, and diagnostics. The `complex-shaping` feature adds `ScriptTypeface`, `ScriptProvider`, and `ShapingData` for sharing script behavior across borrowed font formats. `script-arabic`, `script-thai`, and `script-devanagari` expose the allocation-free `scripts::ARABIC`, `scripts::THAI`, and `scripts::DEVANAGARI` providers.
 
 ## Documentation
 

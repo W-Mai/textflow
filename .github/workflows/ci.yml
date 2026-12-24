@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt-and-layout:
+    name: Format & Test Layout
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path playground/Cargo.toml --check
+          cargo fmt --manifest-path tools/extract-docs/Cargo.toml --check
+          cargo fmt --manifest-path tools/xtask/Cargo.toml --check
+          cargo fmt --manifest-path tools/budget-probe/Cargo.toml --check
+      - name: Check test layout
+        run: cargo xtask test-layout
+      - name: Clippy xtask
+        run: cargo clippy --manifest-path tools/xtask/Cargo.toml --all-targets -- -D warnings
+
+  feature-matrix:
+    name: Features (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: no-default-features
+            flags: --no-default-features
+          - name: unicode
+            flags: --no-default-features --features unicode
+          - name: bidi
+            flags: --no-default-features --features bidi
+          - name: shaping
+            flags: --no-default-features --features shaping
+          - name: alloc
+            flags: --no-default-features --features alloc
+          - name: complex-shaping
+            flags: --no-default-features --features complex-shaping
+          - name: script-arabic
+            flags: --no-default-features --features script-arabic
+          - name: script-thai
+            flags: --no-default-features --features script-thai
+          - name: script-devanagari
+            flags: --no-default-features --features script-devanagari
+          - name: all-features
+            flags: --all-features
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-features-${{ matrix.name }}
+      - name: Run tests
+        run: cargo test ${{ matrix.flags }}
+      - name: Run clippy
+        run: cargo clippy ${{ matrix.flags }} --all-targets -- -D warnings
+
+  embedded:
+    name: Embedded (riscv32imc-unknown-none-elf)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv32imc-unknown-none-elf
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-riscv32imc
+      - name: Cross-compile no_std targets
+        run: |
+          cargo build --lib --no-default-features --target riscv32imc-unknown-none-elf
+          cargo build --lib --no-default-features --features shaping --target riscv32imc-unknown-none-elf
+          cargo build --lib --all-features --target riscv32imc-unknown-none-elf
+
+  msrv:
+    name: MSRV (1.85.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-msrv-1.85.0
+      - name: Check MSRV
+        run: |
+          cargo check --no-default-features
+          cargo check --all-features
+
+  tools:
+    name: Playground & Extract-Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            playground -> playground/target
+            tools/extract-docs -> tools/extract-docs/target
+            tools/budget-probe -> tools/budget-probe/target
+      - name: Test and lint playground
+        run: |
+          cargo test --manifest-path playground/Cargo.toml
+          cargo clippy --manifest-path playground/Cargo.toml --all-targets -- -D warnings
+          cargo run --manifest-path playground/Cargo.toml --bin scaffold_check
+      - name: Test and lint extract-docs
+        run: |
+          cargo test --manifest-path tools/extract-docs/Cargo.toml
+          cargo clippy --manifest-path tools/extract-docs/Cargo.toml --all-targets -- -D warnings
+      - name: Lint budget-probe (wasm32) and verify budget metadata
+        run: |
+          cargo clippy --manifest-path tools/budget-probe/Cargo.toml --target wasm32-unknown-unknown --all-features -- -D warnings
+          cargo xtask budget --check

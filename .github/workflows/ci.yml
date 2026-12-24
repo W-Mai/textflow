@@ -133,4 +133,5 @@ jobs:
       - name: Lint budget-probe (wasm32) and verify budget metadata
         run: |
           cargo clippy --manifest-path tools/budget-probe/Cargo.toml --target wasm32-unknown-unknown --all-features -- -D warnings
+          cargo run --quiet --manifest-path tools/extract-docs/Cargo.toml -- --out playground/web/data
           cargo xtask budget --check

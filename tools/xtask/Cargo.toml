@@ -5,3 +5,6 @@ edition = "2021"
 publish = false
 
 [workspace]
+
+[dependencies]
+syn = { version = "2", features = ["full", "visit"] }

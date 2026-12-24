@@ -1,3 +1,5 @@
+mod test_layout;
+
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -113,6 +115,12 @@ fn main() -> Result<(), String> {
             }
             run_budget(&root, option.is_some())
         }
-        _ => Err("Usage: cargo xtask [build|serve|check|budget]".into()),
+        "test-layout" => {
+            if args.next().is_some() {
+                return Err("Usage: cargo xtask test-layout".into());
+            }
+            test_layout::run(&root)
+        }
+        _ => Err("Usage: cargo xtask [build|serve|check|budget|test-layout]".into()),
     }
 }

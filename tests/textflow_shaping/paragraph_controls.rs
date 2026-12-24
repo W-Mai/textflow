@@ -1,5 +1,3 @@
-#![cfg(feature = "shaping")]
-
 use core::cell::Cell;
 use textflow::layout::{LayoutScratch, WrapMode};
 use textflow::shaping::{

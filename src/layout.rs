@@ -2722,6 +2722,26 @@ impl VisualRun {
         }
     }
 
+    pub(crate) const fn from_parts(
+        text: TextRange,
+        glyphs: TextRange,
+        font_id: FontId,
+        typeface_index: u16,
+        bidi_level: u8,
+        synthetic: bool,
+    ) -> Self {
+        Self {
+            text,
+            glyphs,
+            font_id,
+            typeface_index,
+            logical_run_index: NO_LOGICAL_RUN,
+            script: Script::Common,
+            bidi_level,
+            synthetic,
+        }
+    }
+
     pub const fn text(self) -> TextRange {
         self.text
     }
@@ -2762,6 +2782,24 @@ impl LayoutLine {
             carets: TextRange::new(0, 0),
             origin: FlowPoint { x: 0, y: 0 },
             advance: 0,
+        }
+    }
+
+    pub(crate) const fn from_parts(
+        text: TextRange,
+        runs: TextRange,
+        glyphs: TextRange,
+        carets: TextRange,
+        origin: FlowPoint,
+        advance: i32,
+    ) -> Self {
+        Self {
+            text,
+            runs,
+            glyphs,
+            carets,
+            origin,
+            advance,
         }
     }
 

@@ -109,6 +109,8 @@ mod placement_math;
 mod properties;
 #[cfg(feature = "shaping")]
 mod shaping_math;
+#[cfg(feature = "shaping")]
+mod simple_math;
 mod unicode_math;
 #[cfg(all(feature = "alloc", feature = "shaping"))]
 mod workspace_math;
@@ -121,6 +123,8 @@ pub mod layout;
 pub mod placement;
 #[cfg(feature = "shaping")]
 pub mod shaping;
+#[cfg(feature = "shaping")]
+pub mod simple;
 #[cfg(any(
     feature = "script-arabic",
     feature = "script-thai",

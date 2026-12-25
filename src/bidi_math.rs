@@ -257,4 +257,4 @@ pub(crate) const fn utf8_bytes_ltr_safe(bytes: &[u8]) -> bool {
 
 #[cfg(verus_keep_ghost)]
 #[path = "../proofs/verus/bidi_math.rs"]
-mod verus_proofs;
+pub(crate) mod verus_proofs;

@@ -15,6 +15,9 @@ pub mod bidi_math;
 #[path = "../../src/shaping_math.rs"]
 pub mod shaping_math;
 
+#[path = "../../src/simple_math.rs"]
+pub mod simple_math;
+
 #[path = "../../src/placement_math.rs"]
 pub mod placement_math;
 

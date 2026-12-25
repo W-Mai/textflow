@@ -1,6 +1,17 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.0] - 2026-12-25
+
+### Added
+
+- `textflow::simple` provides zero-scratch, zero-allocation left-to-right paragraph layout directly over `&[&dyn GlyphSource]` (`SimpleLayoutOptions`, `SimpleLayoutError`, `layout_into`) without referencing Unicode, bidi, or complex-shaping tables:
+  - Supports multi-source font fallback, optional `GlyphSource::kerning`, `WrapMode`, `Alignment::{Start, Center, End}`, `TextSpacing`, `Overflow::{Clip, Ellipsis}` (preferring `…` with `...` fallback and exact kerning undo across truncated glyph pairs), `\r\n`/`\r`/`\n` hard-break normalization, and optional `CaretStop` emission (`carets_out: Option<&mut [CaretStop]>`).
+  - Fails closed with `SimpleLayoutError::UnsupportedCapability` on unsupported paragraph options (`BaseDirection::RightToLeft`, non-empty `FontFeature` slices, `Alignment::Justify`, variable `LineWidthProvider`, `\t` with uniform `TabStops`) and Unicode scalar ranges requiring bidirectional reordering, complex shaping, or multi-scalar grapheme composition.
+  - Backed by unbounded Verus proofs (`src/simple_math.rs`, `proofs/verus/simple_math.rs`), Kani bounded harnesses (`proofs/kani/simple.rs`), and Miri checks.
+
+### Fixed
+
+- Included `proofs/kani/**` in packaged crates (excluding only `proofs/verus/**` in `Cargo.toml`) so downstream `cargo kani` verification compiles `textflow-rs` cleanly under `--cfg kani`.
 
 ## [0.4.0] - 2026-12-25
 
@@ -179,7 +190,7 @@
 - Optional reusable `alloc` workspace with fixed admission limits.
 - Explicit capacity, font access, and unsupported-text errors.
 
-[Unreleased]: https://github.com/W-Mai/textflow/compare/v0.4.0...HEAD
+[0.5.0]: https://github.com/W-Mai/textflow/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/W-Mai/textflow/compare/v0.3.5...v0.4.0
 [0.3.5]: https://github.com/W-Mai/textflow/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/W-Mai/textflow/compare/v0.3.3...v0.3.4

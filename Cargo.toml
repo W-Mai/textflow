@@ -15,7 +15,7 @@ exclude = [
     ".github/**",
     ".local/**",
     "playground/**",
-    "proofs/**",
+    "proofs/verus/**",
     "tests/**",
     "tools/**",
 ]
